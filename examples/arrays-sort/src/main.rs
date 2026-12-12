@@ -10,9 +10,23 @@ fn main() {
     ];
     let target = 7;
 
-    // Case 1. Binary sort
+    // Case 1. Binary sort -----------------------------------------------------------------------
     println!("Case 1. Binary sort");
     match binary_sort::binary_search(&arr, target) {
+        Some(index) => println!("Target element = {} found, index = {}", target, index),
+        None => println!("Target element {} not found in array", target),
+    }
+
+    // Case 1.1. Binary sort recursive ------------------------------------------------------------
+    println!("Case 1.1. Binary sort recursive");
+    match binary_sort::binary_search_recursive(&arr, target, 0, arr.len()) {
+        Some(index) => println!("Target element = {} found, index = {}", target, index),
+        None => println!("Target element {} not found in array", target),
+    }
+
+    // Case 1.2. Binary sort first ----------------------------------------------------------------
+    println!("Case 1.2. Binary sort first");
+    match binary_sort::binary_search_first(&arr, target) {
         Some(index) => println!("Target element = {} found, index = {}", target, index),
         None => println!("Target element {} not found in array", target),
     }
