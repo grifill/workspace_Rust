@@ -1,14 +1,22 @@
-//extern crate rand;
-//use rand::RngExt;
+use rand::RngExt;
 
 mod binary_sort;
 mod merge_sort;
 
 fn main() {
-    let mut arr = vec![
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-    ];
-    let target = 7;
+    // Target num
+    let target = 8;
+    // Array size
+    let arr_size = 25;
+
+    // Create Vec<i32> from arr_size
+    let mut arr: Vec<i32> = (0..arr_size)
+        .map(|_| rand::rng().random_range(1..=100))
+        .collect();
+
+    // Sort in ascending order (from smallest to largest)
+    arr.sort();
+    println!("Research buff: {:?}", arr);
 
     // Case 1. Binary sort -----------------------------------------------------------------------
     println!("Case 1. Binary sort");
