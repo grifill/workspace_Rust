@@ -4,9 +4,9 @@ mod binary_sort;
 mod merge_sort;
 
 fn main() {
-    // Target num
+    // Искомое число
     let target = 8;
-    // Array size
+    // Размер массива
     let arr_size = 25;
 
     // Create Vec<i32> from arr_size
