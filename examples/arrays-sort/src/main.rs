@@ -9,14 +9,14 @@ fn main() {
     // Размер массива
     let arr_size = 25;
 
-    // Create Vec<i32> from arr_size
+    // Создаем массив типа Vec<i32> указанного нами размера и заполняем его случайными числами от 1 до 100
     let mut arr: Vec<i32> = (0..arr_size)
         .map(|_| rand::rng().random_range(1..=100))
         .collect();
 
-    // Sort in ascending order (from smallest to largest)
+    // Сортируем массив от меньшего числа к большему числу (по порядку)
     arr.sort();
-    println!("Research buff: {:?}", arr);
+    println!("Исследуемый массив: {:?}", arr);
 
     // Case 1. Binary sort -----------------------------------------------------------------------
     println!("Case 1. Binary sort");
