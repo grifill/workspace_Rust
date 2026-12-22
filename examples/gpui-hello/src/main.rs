@@ -1,5 +1,5 @@
 use gpui_kit::component::{
-    Root, TitleBar,
+    TitleBar,
     button::{Button, ButtonVariants},
     label::Label,
 };
@@ -39,14 +39,11 @@ fn main() {
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
 
-        // Настраиваем параметры окна для работы TitleBar и отключаем двойную рамку ОС
         let mut options = TitleBar::window_options();
         options.window_decorations = Some(WindowDecorations::Client);
+        options.window_background = WindowBackgroundAppearance::Transparent;
 
-        open_window(options, cx, |window, cx| {
-            let view = cx.new(|_| HelloWorld);
-            cx.new(|cx| Root::new(view, window, cx))
-        })
-        .detach_and_log_err(cx);
+        // open_window из gpui_kit сам оборачивает view в Root
+        open_window(options, cx, |_, cx| cx.new(|_| HelloWorld)).detach_and_log_err(cx);
     });
 }
