@@ -3,6 +3,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable, StyledExt, TitleBar,
     badge::Badge,
     button::{Button, ButtonVariants as _},
+    chart::LineChart,
     label::Label,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -30,6 +31,12 @@ struct StockTile {
 }
 
 #[derive(Clone, Debug)]
+struct CandlePoint {
+    time_label: SharedString,
+    close: f64,
+}
+
+#[derive(Clone, Debug)]
 struct LayoutRect {
     x: f32,
     y: f32,
@@ -46,6 +53,8 @@ struct IssResponse {
     securities: Option<IssBlock>,
     #[serde(default)]
     marketdata: Option<IssBlock>,
+    #[serde(default)]
+    candles: Option<IssBlock>,
 }
 
 #[derive(Deserialize)]
@@ -141,6 +150,54 @@ async fn fetch_moex_blue_chips() -> Result<Vec<StockTile>> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     Ok(stocks)
+}
+
+/// Загрузка 10-минутных свечей за последние торги для внутридневного графика
+async fn fetch_intraday_candles(ticker: String) -> Result<Vec<CandlePoint>> {
+    let client = reqwest::Client::builder()
+        .user_agent("moex-monitor/0.1")
+        .timeout(Duration::from_secs(10))
+        .build()?;
+
+    let host = ["iss", "moex", "com"].join(".");
+    let url = format!(
+        "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}/candles.json\
+         ?iss.meta=off\
+         &iss.only=candles\
+         &candles.columns=begin,close\
+         &interval=10\
+         &iss.reverse=true\
+         &limit=65"
+    );
+
+    let resp: IssResponse = client.get(&url).send().await?.json().await?;
+    let mut points = Vec::new();
+
+    if let Some(candles) = resp.candles {
+        for row in candles.data {
+            if let (Some(begin), Some(close)) = (
+                row.first().and_then(|v| v.as_str()),
+                row.get(1).and_then(|v| v.as_f64()),
+            ) {
+                // Извлекаем время HH:MM из строки формата "YYYY-MM-DD HH:MM:SS"
+                let short_time = begin
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|t| t.get(0..5))
+                    .unwrap_or(begin)
+                    .to_string();
+
+                points.push(CandlePoint {
+                    time_label: short_time.into(),
+                    close,
+                });
+            }
+        }
+    }
+
+    // Разворачиваем в хронологическом порядке (слева направо)
+    points.reverse();
+    Ok(points)
 }
 
 // --- 2. Точный Squarified Treemap ---
@@ -304,18 +361,57 @@ fn color_for_change(pct: f64) -> Rgba {
     } else {
         neutral
     };
-
     Rgba { r, g, b, a: 1.0 }
 }
-
-// --- 3. Отдельное окно детальной информации об акции ---
-
+// --- 3. Отдельное окно детальной информации и графика об акции ---
 struct StockDetailWindow {
     stock: StockTile,
+    candles: Vec<CandlePoint>,
+    chart_status: SharedString,
 }
-
+impl StockDetailWindow {
+    fn new(stock: StockTile, cx: &mut Context<Self>) -> Self {
+        let ticker = stock.ticker.clone();
+        let mut win = Self {
+            stock,
+            candles: Vec::new(),
+            chart_status: "Загрузка внутридневного графика...".into(),
+        };
+        win.load_chart(ticker, cx);
+        win
+    }
+    fn load_chart(&mut self, ticker: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { tokio_rt().block_on(fetch_intraday_candles(ticker)) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(points) if !points.is_empty() => {
+                        view.candles = points;
+                        view.chart_status = "".into();
+                    }
+                    Ok(_) => {
+                        view.chart_status = "Нет свечных данных за сессию".into();
+                    }
+                    Err(e) => {
+                        view.chart_status = format!("Ошибка загрузки графика: {e}").into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
 impl Render for StockDetailWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let line_color = if self.stock.change_pct >= 0.0 {
+            rgb(0x2ecc59)
+        } else {
+            rgb(0xf63538)
+        };
         div()
             .v_flex()
             .size_full()
@@ -324,8 +420,8 @@ impl Render for StockDetailWindow {
             .border_1()
             .border_color(cx.theme().border)
             .child(TitleBar::new().child(Label::new(format!(
-                "{} — Карточка эмитента",
-                self.stock.ticker
+                "{} — {} (внутридневной график)",
+                self.stock.ticker, self.stock.name
             ))))
             .child(
                 div()
@@ -333,53 +429,72 @@ impl Render for StockDetailWindow {
                     .flex_1()
                     .p_4()
                     .gap_3()
-                    .justify_between()
+                    // Верхняя карточка с ключевыми показателями
                     .child(
                         div()
-                            .v_flex()
-                            .gap_2()
+                            .h_flex()
+                            .justify_between()
+                            .items_center()
+                            .p_3()
+                            .rounded_md()
+                            .bg(cx.theme().secondary)
+                            .border_1()
+                            .border_color(cx.theme().border)
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(format!("{} ({})", self.stock.name, self.stock.ticker)),
+                                    .v_flex()
+                                    .gap_1()
+                                    .child(div().text_lg().font_weight(FontWeight::BOLD).child(
+                                        format!("{} ({})", self.stock.name, self.stock.ticker),
+                                    ))
+                                    .child(Label::new(format!(
+                                        "Цена: {:.2} ₽ ({:+.2}%)",
+                                        self.stock.price, self.stock.change_pct
+                                    ))),
                             )
                             .child(
                                 div()
                                     .v_flex()
-                                    .gap_2()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(cx.theme().secondary)
-                                    .border_1()
-                                    .border_color(cx.theme().border)
+                                    .gap_1()
+                                    .items_end()
                                     .child(Label::new(format!(
-                                        "Текущая цена: {:.2} ₽",
-                                        self.stock.price
-                                    )))
-                                    .child(Label::new(format!(
-                                        "Изменение за день: {:+.2}%",
-                                        self.stock.change_pct
-                                    )))
-                                    .child(Label::new(format!(
-                                        "Вес в индексе MOEXBC: {:.2}%",
+                                        "Вес в MOEXBC: {:.2}%",
                                         self.stock.weight
                                     )))
                                     .child(Label::new(format!(
-                                        "Оборот за день: {:.2} млн ₽",
+                                        "Оборот: {:.2} млн ₽",
                                         self.stock.volume_rub / 1_000_000.0
                                     ))),
                             ),
                     )
+                    // Внутридневной график LineChart
                     .child(
-                        div().h_flex().justify_end().child(
-                            Button::new("close-detail-win")
-                                .primary()
-                                .label("Закрыть окно")
-                                .on_click(move |_, window, _| {
-                                    window.remove_window();
-                                }),
-                        ),
+                        div()
+                            .flex_1()
+                            .size_full()
+                            .p_4()
+                            .rounded_md()
+                            .bg(cx.theme().secondary)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .when(self.candles.is_empty(), |el| {
+                                el.flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Label::new(self.chart_status.clone()))
+                            })
+                            .when(!self.candles.is_empty(), |el| {
+                                el.child(
+                                    LineChart::new(self.candles.clone())
+                                        .x(|d| d.time_label.clone())
+                                        .y(|d| d.close)
+                                        .stroke(line_color)
+                                        .dot()
+                                        .tick_margin(4)
+                                        .y_axis(true)
+                                        .y_tick_count(6),
+                                )
+                            }),
                     ),
             )
     }
@@ -448,11 +563,11 @@ impl MoexMapApp {
         options.window_background = WindowBackgroundAppearance::Transparent;
         options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(380.0), px(280.0)),
+            size(px(740.0), px(520.0)),
             cx,
         )));
         open_window(options, cx, move |_win, cx| {
-            cx.new(|_cx| StockDetailWindow { stock })
+            cx.new(|cx| StockDetailWindow::new(stock, cx))
         })
         .detach_and_log_err(cx);
     }
@@ -564,9 +679,11 @@ impl Render for MoexMapApp {
                                 self.hovered_ticker.as_deref() == Some(ticker.as_str());
                             let bg_color = color_for_change(stock.change_pct);
                             let min_dim = rect.w.min(rect.h);
-                            let show_details = rect.w > 78.0 && rect.h > 50.0;
-                            let show_ticker = rect.w > 34.0 && rect.h > 20.0;
-                            let title_size = (min_dim * 0.22).clamp(11.0, 26.0);
+                            // Снижены пороги, чтобы MOEX и другие малые плитки показывали цену и %
+                            let show_details = rect.w > 46.0 && rect.h > 34.0;
+                            let show_ticker = rect.w > 26.0 && rect.h > 16.0;
+                            let title_size = (min_dim * 0.22).clamp(10.0, 26.0);
+                            let sub_size = (title_size * 0.68).clamp(9.0, 16.0);
                             div()
                                 .id(ElementId::Name(ticker.clone().into()))
                                 .v_flex()
@@ -604,6 +721,7 @@ impl Render for MoexMapApp {
                                     el.child(
                                         div()
                                             .text_size(px(title_size))
+                                            .line_height(px(title_size + 2.0))
                                             .font_weight(FontWeight::BOLD)
                                             .child(ticker),
                                     )
@@ -611,12 +729,14 @@ impl Render for MoexMapApp {
                                 .when(show_details, |el| {
                                     el.child(
                                         div()
-                                            .text_size(px((title_size * 0.65).max(10.0)))
+                                            .text_size(px(sub_size))
+                                            .line_height(px(sub_size + 2.0))
                                             .child(format!("{:+.2}%", rect.stock.change_pct)),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px((title_size * 0.55).max(9.0)))
+                                            .text_size(px(sub_size))
+                                            .line_height(px(sub_size + 2.0))
                                             .text_color(rgb(0xe0e4ec))
                                             .child(format!("{:.2} ₽", rect.stock.price)),
                                     )
