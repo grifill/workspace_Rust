@@ -363,30 +363,98 @@ fn color_for_change(pct: f64) -> Rgba {
     };
     Rgba { r, g, b, a: 1.0 }
 }
-// --- 3. Отдельное окно детальной информации и графика об акции ---
-struct StockDetailWindow {
-    stock: StockTile,
+
+// --- 3. Главное окно приложения (карта рынка + встроенная панель графика) ---
+
+struct MoexMapApp {
+    stocks: Vec<StockTile>,
+    status: SharedString,
+    is_loading: bool,
+    hovered_ticker: Option<String>,
+    map_size: Size<Pixels>,
+    // Состояние встроенного окна деталей акции
+    selected_stock: Option<StockTile>,
     candles: Vec<CandlePoint>,
     chart_status: SharedString,
 }
-impl StockDetailWindow {
-    fn new(stock: StockTile, cx: &mut Context<Self>) -> Self {
-        let ticker = stock.ticker.clone();
-        let mut win = Self {
-            stock,
+
+impl MoexMapApp {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let mut app = Self {
+            stocks: Vec::new(),
+            status: "Загрузка MOEXBC...".into(),
+            is_loading: true,
+            hovered_ticker: None,
+            map_size: size(px(1200.0), px(700.0)),
+            selected_stock: None,
             candles: Vec::new(),
-            chart_status: "Загрузка внутридневного графика...".into(),
+            chart_status: "".into(),
         };
-        win.load_chart(ticker, cx);
-        win
+        app.trigger_refresh(cx);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.trigger_refresh(cx);
+                });
+            }
+        })
+        .detach();
+        app
     }
-    fn load_chart(&mut self, ticker: String, cx: &mut Context<Self>) {
+
+    fn trigger_refresh(&mut self, cx: &mut Context<Self>) {
+        self.is_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async { tokio_rt().block_on(fetch_moex_blue_chips()) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_loading = false;
+                match res {
+                    Ok(data) if !data.is_empty() => {
+                        if let Some(sel) = &view.selected_stock {
+                            if let Some(updated) = data.iter().find(|s| s.ticker == sel.ticker) {
+                                view.selected_stock = Some(updated.clone());
+                            }
+                        }
+                        view.stocks = data;
+                        view.status = format!("MOEXBC • {} бумаг", view.stocks.len()).into();
+                    }
+                    Ok(_) => {
+                        view.status = "Нет данных от MOEX ISS".into();
+                    }
+                    Err(e) => {
+                        view.status = format!("Ошибка загрузки: {e}").into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_stock(&mut self, stock: StockTile, cx: &mut Context<Self>) {
+        let ticker = stock.ticker.clone();
+        self.selected_stock = Some(stock);
+        self.candles.clear();
+        self.chart_status = "Загрузка внутридневного графика...".into();
+        cx.notify();
+
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { tokio_rt().block_on(fetch_intraday_candles(ticker)) })
                 .await;
+
             let _ = this.update(cx, |view, cx| {
+                if view.selected_stock.is_none() {
+                    return;
+                }
                 match res {
                     Ok(points) if !points.is_empty() => {
                         view.candles = points;
@@ -404,32 +472,70 @@ impl StockDetailWindow {
         })
         .detach();
     }
-}
-impl Render for StockDetailWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let line_color = if self.stock.change_pct >= 0.0 {
+
+    fn close_stock_detail(&mut self, cx: &mut Context<Self>) {
+        self.selected_stock = None;
+        self.candles.clear();
+        self.chart_status = "".into();
+        cx.notify();
+    }
+
+    /// Встроенное модальное окно с информацией об акции и отмасштабированным графиком
+    fn render_detail_overlay(&self, stock: &StockTile, cx: &mut Context<Self>) -> impl IntoElement {
+        let line_color = if stock.change_pct >= 0.0 {
             rgb(0x2ecc59)
         } else {
             rgb(0xf63538)
         };
+
+        let (y_min, y_max) = if !self.candles.is_empty() {
+            let min_val = self
+                .candles
+                .iter()
+                .map(|c| c.close)
+                .fold(f64::INFINITY, f64::min);
+            let max_val = self
+                .candles
+                .iter()
+                .map(|c| c.close)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let span = (max_val - min_val).max(max_val * 0.002).max(0.01);
+            let pad = span * 0.12;
+            ((min_val - pad).max(0.0), max_val + pad)
+        } else {
+            (0.0, 100.0)
+        };
+
         div()
-            .v_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(TitleBar::new().child(Label::new(format!(
-                "{} — {} (внутридневной график)",
-                self.stock.ticker, self.stock.name
-            ))))
+            .id("detail-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_click(cx.listener(|view, _ev, _win, cx| {
+                view.close_stock_detail(cx);
+            }))
             .child(
                 div()
+                    .id("detail-modal")
                     .v_flex()
-                    .flex_1()
+                    .w(px(780.0))
+                    .h(px(500.0))
+                    .max_w_full()
+                    .max_h_full()
                     .p_4()
                     .gap_3()
-                    // Верхняя карточка с ключевыми показателями
+                    .rounded_lg()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_xl()
+                    .on_click(|_ev, _win, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         div()
                             .h_flex()
@@ -444,30 +550,45 @@ impl Render for StockDetailWindow {
                                 div()
                                     .v_flex()
                                     .gap_1()
-                                    .child(div().text_lg().font_weight(FontWeight::BOLD).child(
-                                        format!("{} ({})", self.stock.name, self.stock.ticker),
-                                    ))
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(format!("{} ({})", stock.name, stock.ticker)),
+                                    )
                                     .child(Label::new(format!(
                                         "Цена: {:.2} ₽ ({:+.2}%)",
-                                        self.stock.price, self.stock.change_pct
+                                        stock.price, stock.change_pct
                                     ))),
                             )
                             .child(
                                 div()
-                                    .v_flex()
-                                    .gap_1()
-                                    .items_end()
-                                    .child(Label::new(format!(
-                                        "Вес в MOEXBC: {:.2}%",
-                                        self.stock.weight
-                                    )))
-                                    .child(Label::new(format!(
-                                        "Оборот: {:.2} млн ₽",
-                                        self.stock.volume_rub / 1_000_000.0
-                                    ))),
+                                    .h_flex()
+                                    .gap_4()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .v_flex()
+                                            .gap_1()
+                                            .items_end()
+                                            .child(Label::new(format!(
+                                                "Вес в MOEXBC: {:.2}%",
+                                                stock.weight
+                                            )))
+                                            .child(Label::new(format!(
+                                                "Оборот: {:.2} млн ₽",
+                                                stock.volume_rub / 1_000_000.0
+                                            ))),
+                                    )
+                                    .child(
+                                        Button::new("close-detail-btn").label("Закрыть").on_click(
+                                            cx.listener(|view, _ev, _win, cx| {
+                                                view.close_stock_detail(cx);
+                                            }),
+                                        ),
+                                    ),
                             ),
                     )
-                    // Внутридневной график LineChart
                     .child(
                         div()
                             .flex_1()
@@ -488,90 +609,20 @@ impl Render for StockDetailWindow {
                                     LineChart::new(self.candles.clone())
                                         .x(|d| d.time_label.clone())
                                         .y(|d| d.close)
+                                        .linear()
                                         .stroke(line_color)
-                                        .dot()
-                                        .tick_margin(4)
+                                        .x_tick_count(7)
+                                        .y_domain(y_min, y_max)
                                         .y_axis(true)
-                                        .y_tick_count(6),
+                                        .y_tick_count(6)
+                                        .y_tick_format(|v| format!("{v:.2}")),
                                 )
                             }),
                     ),
             )
     }
 }
-// --- 4. Главное окно приложения ---
-struct MoexMapApp {
-    stocks: Vec<StockTile>,
-    status: SharedString,
-    is_loading: bool,
-    hovered_ticker: Option<String>,
-    map_size: Size<Pixels>,
-}
-impl MoexMapApp {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let mut app = Self {
-            stocks: Vec::new(),
-            status: "Загрузка MOEXBC...".into(),
-            is_loading: true,
-            hovered_ticker: None,
-            map_size: size(px(1200.0), px(700.0)),
-        };
-        app.trigger_refresh(cx);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(30))
-                    .await;
-                let _ = this.update(cx, |view, cx| {
-                    view.trigger_refresh(cx);
-                });
-            }
-        })
-        .detach();
-        app
-    }
-    fn trigger_refresh(&mut self, cx: &mut Context<Self>) {
-        self.is_loading = true;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async { tokio_rt().block_on(fetch_moex_blue_chips()) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.is_loading = false;
-                match res {
-                    Ok(data) if !data.is_empty() => {
-                        view.stocks = data;
-                        view.status = format!("MOEXBC • {} бумаг", view.stocks.len()).into();
-                    }
-                    Ok(_) => {
-                        view.status = "Нет данных от MOEX ISS".into();
-                    }
-                    Err(e) => {
-                        view.status = format!("Ошибка загрузки: {e}").into();
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    fn open_stock_window(stock: StockTile, cx: &mut App) {
-        let mut options = TitleBar::window_options();
-        options.window_decorations = Some(WindowDecorations::Client);
-        options.window_background = WindowBackgroundAppearance::Transparent;
-        options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(740.0), px(520.0)),
-            cx,
-        )));
-        open_window(options, cx, move |_win, cx| {
-            cx.new(|cx| StockDetailWindow::new(stock, cx))
-        })
-        .detach_and_log_err(cx);
-    }
-}
+
 impl Render for MoexMapApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let map_w = f32::from(self.map_size.width);
@@ -582,6 +633,7 @@ impl Render for MoexMapApp {
             .as_ref()
             .and_then(|t| self.stocks.iter().find(|s| &s.ticker == t));
         let view_entity = cx.entity().clone();
+
         div()
             .v_flex()
             .size_full()
@@ -635,117 +687,127 @@ impl Render for MoexMapApp {
                     ),
             )
             .child(
-                div().flex_1().size_full().p_2().overflow_hidden().child(
-                    div()
-                        .relative()
-                        .size_full()
-                        .rounded_md()
-                        .overflow_hidden()
-                        .child(
-                            canvas(
-                                move |bounds, _win, cx| {
-                                    let new_size = bounds.size;
-                                    view_entity.update(cx, |view, cx| {
-                                        if (f32::from(view.map_size.width)
-                                            - f32::from(new_size.width))
-                                        .abs()
-                                            > 0.5
-                                            || (f32::from(view.map_size.height)
-                                                - f32::from(new_size.height))
+                div()
+                    .relative()
+                    .flex_1()
+                    .size_full()
+                    .p_2()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(
+                                canvas(
+                                    move |bounds, _win, cx| {
+                                        let new_size = bounds.size;
+                                        view_entity.update(cx, |view, cx| {
+                                            if (f32::from(view.map_size.width)
+                                                - f32::from(new_size.width))
                                             .abs()
                                                 > 0.5
-                                        {
-                                            view.map_size = new_size;
-                                            cx.notify();
-                                        }
-                                    });
-                                },
-                                |_bounds, _state, _win, _cx| {},
-                            )
-                            .absolute()
-                            .size_full(),
-                        )
-                        .when(rects.is_empty(), |el| {
-                            el.flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Label::new(self.status.clone()))
-                        })
-                        .children(rects.into_iter().map(|rect| {
-                            let stock = rect.stock.clone();
-                            let ticker = stock.ticker.clone();
-                            let ticker_hover = ticker.clone();
-                            let is_hovered =
-                                self.hovered_ticker.as_deref() == Some(ticker.as_str());
-                            let bg_color = color_for_change(stock.change_pct);
-                            let min_dim = rect.w.min(rect.h);
-                            // Снижены пороги, чтобы MOEX и другие малые плитки показывали цену и %
-                            let show_details = rect.w > 46.0 && rect.h > 34.0;
-                            let show_ticker = rect.w > 26.0 && rect.h > 16.0;
-                            let title_size = (min_dim * 0.22).clamp(10.0, 26.0);
-                            let sub_size = (title_size * 0.68).clamp(9.0, 16.0);
-                            div()
-                                .id(ElementId::Name(ticker.clone().into()))
-                                .v_flex()
+                                                || (f32::from(view.map_size.height)
+                                                    - f32::from(new_size.height))
+                                                .abs()
+                                                    > 0.5
+                                            {
+                                                view.map_size = new_size;
+                                                cx.notify();
+                                            }
+                                        });
+                                    },
+                                    |_bounds, _state, _win, _cx| {},
+                                )
                                 .absolute()
-                                .left(px(rect.x))
-                                .top(px(rect.y))
-                                .w(px(rect.w))
-                                .h(px(rect.h))
-                                .bg(bg_color)
-                                .border_1()
-                                .border_color(if is_hovered {
-                                    rgb(0xffffff)
-                                } else {
-                                    rgb(0x181a20)
-                                })
-                                .text_color(rgb(0xffffff))
-                                .items_center()
-                                .justify_center()
-                                .overflow_hidden()
-                                .cursor_pointer()
-                                .on_hover(cx.listener(move |view, hovered, _win, cx| {
-                                    if *hovered {
-                                        view.hovered_ticker = Some(ticker_hover.clone());
-                                    } else if view.hovered_ticker.as_deref()
-                                        == Some(ticker_hover.as_str())
-                                    {
-                                        view.hovered_ticker = None;
-                                    }
-                                    cx.notify();
-                                }))
-                                .on_click(move |_ev, _win, cx| {
-                                    Self::open_stock_window(stock.clone(), cx);
-                                })
-                                .when(show_ticker, |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(title_size))
-                                            .line_height(px(title_size + 2.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(ticker),
-                                    )
-                                })
-                                .when(show_details, |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(sub_size))
-                                            .line_height(px(sub_size + 2.0))
-                                            .child(format!("{:+.2}%", rect.stock.change_pct)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(sub_size))
-                                            .line_height(px(sub_size + 2.0))
-                                            .text_color(rgb(0xe0e4ec))
-                                            .child(format!("{:.2} ₽", rect.stock.price)),
-                                    )
-                                })
-                        })),
-                ),
+                                .size_full(),
+                            )
+                            .when(rects.is_empty(), |el| {
+                                el.flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Label::new(self.status.clone()))
+                            })
+                            .children(rects.into_iter().map(|rect| {
+                                let stock = rect.stock.clone();
+                                let ticker = stock.ticker.clone();
+                                let ticker_hover = ticker.clone();
+                                let is_hovered =
+                                    self.hovered_ticker.as_deref() == Some(ticker.as_str());
+                                let bg_color = color_for_change(stock.change_pct);
+                                let min_dim = rect.w.min(rect.h);
+                                // Снижены пороги, чтобы MOEX и другие малые плитки показывали цену и %
+                                let show_details = rect.w > 46.0 && rect.h > 34.0;
+                                let show_ticker = rect.w > 26.0 && rect.h > 16.0;
+                                let title_size = (min_dim * 0.22).clamp(10.0, 26.0);
+                                let sub_size = (title_size * 0.68).clamp(9.0, 16.0);
+                                div()
+                                    .id(ElementId::Name(ticker.clone().into()))
+                                    .v_flex()
+                                    .absolute()
+                                    .left(px(rect.x))
+                                    .top(px(rect.y))
+                                    .w(px(rect.w))
+                                    .h(px(rect.h))
+                                    .bg(bg_color)
+                                    .border_1()
+                                    .border_color(if is_hovered {
+                                        rgb(0xffffff)
+                                    } else {
+                                        rgb(0x181a20)
+                                    })
+                                    .text_color(rgb(0xffffff))
+                                    .items_center()
+                                    .justify_center()
+                                    .overflow_hidden()
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(move |view, hovered, _win, cx| {
+                                        if *hovered {
+                                            view.hovered_ticker = Some(ticker_hover.clone());
+                                        } else if view.hovered_ticker.as_deref()
+                                            == Some(ticker_hover.as_str())
+                                        {
+                                            view.hovered_ticker = None;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .on_click(cx.listener(move |view, _ev, _win, cx| {
+                                        view.select_stock(stock.clone(), cx);
+                                    }))
+                                    .when(show_ticker, |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(title_size))
+                                                .line_height(px(title_size + 2.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(ticker),
+                                        )
+                                    })
+                                    .when(show_details, |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(sub_size))
+                                                .line_height(px(sub_size + 2.0))
+                                                .child(format!("{:+.2}%", rect.stock.change_pct)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(sub_size))
+                                                .line_height(px(sub_size + 2.0))
+                                                .text_color(rgb(0xe0e4ec))
+                                                .child(format!("{:.2} ₽", rect.stock.price)),
+                                        )
+                                    })
+                            })),
+                    )
+                    .when_some(self.selected_stock.as_ref(), |el, stock| {
+                        el.child(self.render_detail_overlay(stock, cx))
+                    }),
             )
     }
 }
+
 fn main() {
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
