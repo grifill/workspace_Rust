@@ -1,9 +1,10 @@
 use anyhow::Result;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable, StyledExt, TitleBar,
+    ActiveTheme as _, Disableable, Sizable as _, StyledExt, TitleBar,
     badge::Badge,
     button::{Button, ButtonVariants as _},
     chart::LineChart,
+    input::{Input, InputEvent, InputState},
     label::Label,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,7 +19,91 @@ fn tokio_rt() -> &'static tokio::runtime::Runtime {
     RT.get_or_init(|| tokio::runtime::Runtime::new().expect("Не удалось создать Tokio Runtime"))
 }
 
-// --- 1. Модели данных MOEX ISS ---
+// --- 1. Модели данных и конфигурации MOEX ISS ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarketIndex {
+    MoexBc,
+    Imoex,
+    Rtsi,
+    MoexOg,
+    MoexFn,
+    MoexMm,
+    MoexCn,
+    MoexIt,
+    MoexEu,
+    MoexTn,
+    MoexCh,
+    MoexRe,
+}
+
+impl MarketIndex {
+    const ALL: [Self; 12] = [
+        Self::MoexBc,
+        Self::Imoex,
+        Self::Rtsi,
+        Self::MoexOg,
+        Self::MoexFn,
+        Self::MoexMm,
+        Self::MoexCn,
+        Self::MoexIt,
+        Self::MoexEu,
+        Self::MoexTn,
+        Self::MoexCh,
+        Self::MoexRe,
+    ];
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::MoexBc => "MOEXBC",
+            Self::Imoex => "IMOEX",
+            Self::Rtsi => "RTSI",
+            Self::MoexOg => "MOEXOG",
+            Self::MoexFn => "MOEXFN",
+            Self::MoexMm => "MOEXMM",
+            Self::MoexCn => "MOEXCN",
+            Self::MoexIt => "MOEXIT",
+            Self::MoexEu => "MOEXEU",
+            Self::MoexTn => "MOEXTN",
+            Self::MoexCh => "MOEXCH",
+            Self::MoexRe => "MOEXRE",
+        }
+    }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::MoexBc => "MOEXBC",
+            Self::Imoex => "IMOEX",
+            Self::Rtsi => "RTSI",
+            Self::MoexOg => "Нефтегаз",
+            Self::MoexFn => "Финансы",
+            Self::MoexMm => "Металлы",
+            Self::MoexCn => "Потреб.",
+            Self::MoexIt => "ИТ/Телеком",
+            Self::MoexEu => "Энергетика",
+            Self::MoexTn => "Транспорт",
+            Self::MoexCh => "Химия",
+            Self::MoexRe => "Недвиж.",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::MoexBc => "MOEXBC (Голубые фишки)",
+            Self::Imoex => "IMOEX (Индекс МосБиржи)",
+            Self::Rtsi => "RTSI (Индекс РТС)",
+            Self::MoexOg => "MOEXOG (Нефть и газ)",
+            Self::MoexFn => "MOEXFN (Финансы)",
+            Self::MoexMm => "MOEXMM (Металлы и добыча)",
+            Self::MoexCn => "MOEXCN (Потребительский сектор)",
+            Self::MoexIt => "MOEXIT (ИТ и телекоммуникации)",
+            Self::MoexEu => "MOEXEU (Электроэнергетика)",
+            Self::MoexTn => "MOEXTN (Транспорт)",
+            Self::MoexCh => "MOEXCH (Химия и нефтехимия)",
+            Self::MoexRe => "MOEXRE (Недвижимость)",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct StockTile {
@@ -63,20 +148,21 @@ struct IssBlock {
     data: Vec<Vec<serde_json::Value>>,
 }
 
-async fn fetch_moex_blue_chips() -> Result<Vec<StockTile>> {
+async fn fetch_index_stocks(index: MarketIndex) -> Result<Vec<StockTile>> {
     let client = reqwest::Client::builder()
         .user_agent("moex-monitor/0.1")
         .timeout(Duration::from_secs(10))
         .build()?;
 
     let host = ["iss", "moex", "com"].join(".");
+    let index_code = index.code();
 
     let index_url = format!(
-        "https://{host}/iss/statistics/engines/stock/markets/index/analytics/MOEXBC.json\
+        "https://{host}/iss/statistics/engines/stock/markets/index/analytics/{index_code}.json\
          ?iss.meta=off\
          &iss.only=analytics\
          &analytics.columns=ticker,shortnames,weight\
-         &limit=50"
+         &limit=100"
     );
     let index_resp: IssResponse = client.get(&index_url).send().await?.json().await?;
 
@@ -151,6 +237,67 @@ async fn fetch_moex_blue_chips() -> Result<Vec<StockTile>> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     Ok(stocks)
+}
+
+/// Загрузка карточки произвольной бумаги с доски TQBR по тикеру (если её нет в текущем индексе)
+async fn fetch_single_stock(ticker: String) -> Result<Option<StockTile>> {
+    let client = reqwest::Client::builder()
+        .user_agent("moex-monitor/0.1")
+        .timeout(Duration::from_secs(10))
+        .build()?;
+
+    let host = ["iss", "moex", "com"].join(".");
+    let url = format!(
+        "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}.json\
+         ?iss.meta=off\
+         &iss.only=securities,marketdata\
+         &securities.columns=SECID,SHORTNAME,PREVPRICE\
+         &marketdata.columns=SECID,LAST,LASTTOPREVPRICE,VALTODAY"
+    );
+
+    let resp: IssResponse = client.get(&url).send().await?.json().await?;
+    let mut name = ticker.clone();
+    let mut prev_price = 0.0;
+    let mut found_sec = false;
+
+    if let Some(sec) = resp.securities {
+        if let Some(row) = sec.data.first() {
+            found_sec = true;
+            if let Some(n) = row.get(1).and_then(|v| v.as_str()) {
+                name = n.to_string();
+            }
+            if let Some(p) = row.get(2).and_then(|v| v.as_f64()) {
+                prev_price = p;
+            }
+        }
+    }
+
+    if !found_sec {
+        return Ok(None);
+    }
+
+    let mut price = prev_price;
+    let mut change_pct = 0.0;
+    let mut volume_rub = 0.0;
+
+    if let Some(md) = resp.marketdata {
+        if let Some(row) = md.data.first() {
+            if let Some(last) = row.get(1).and_then(|v| v.as_f64()) {
+                price = last;
+            }
+            change_pct = row.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            volume_rub = row.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        }
+    }
+
+    Ok(Some(StockTile {
+        ticker,
+        name,
+        price,
+        change_pct,
+        weight: 0.0,
+        volume_rub,
+    }))
 }
 
 /// Форматирует дату из "YYYY-MM-DD" в "DD.MM.YYYY"
@@ -376,7 +523,7 @@ fn color_for_change(pct: f64) -> Rgba {
 }
 
 /// Строит подписи торговых дат вдоль оси X: в точках смены дня (и в начале серии)
-/// возвращает дату (например, "29.12.2026"), а в остальных точках — пустую строку.
+/// возвращает дату (например, "29.12.2026").
 fn build_date_axis_ticks(candles: &[CandlePoint]) -> Vec<(usize, SharedString)> {
     let mut ticks = Vec::new();
     let mut prev_date: Option<&str> = None;
@@ -391,32 +538,60 @@ fn build_date_axis_ticks(candles: &[CandlePoint]) -> Vec<(usize, SharedString)> 
     ticks
 }
 
-// --- 3. Главное окно приложения (карта рынка + встроенная панель графика) ---
+// --- 3. Главное окно приложения ---
 
 struct MoexMapApp {
+    current_index: MarketIndex,
     stocks: Vec<StockTile>,
     status: SharedString,
     is_loading: bool,
     hovered_ticker: Option<String>,
     map_size: Size<Pixels>,
-    // Состояние встроенного окна деталей акции
+    // Поиск по тикеру
+    search_input: Entity<InputState>,
+    search_query: String,
+    _search_sub: Subscription,
+    // Встроенное модальное окно деталей акции
     selected_stock: Option<StockTile>,
     candles: Vec<CandlePoint>,
     chart_status: SharedString,
 }
 
 impl MoexMapApp {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Тикер (напр. GAZP)"));
+
+        let _search_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |view, state, event: &InputEvent, _win, cx| match event {
+                InputEvent::Change => {
+                    view.search_query = state.read(cx).value().trim().to_uppercase();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    view.open_ticker_from_search(cx);
+                }
+                _ => {}
+            },
+        );
+
         let mut app = Self {
+            current_index: MarketIndex::MoexBc,
             stocks: Vec::new(),
             status: "Загрузка MOEXBC...".into(),
             is_loading: true,
             hovered_ticker: None,
             map_size: size(px(1200.0), px(700.0)),
+            search_input,
+            search_query: String::new(),
+            _search_sub,
             selected_stock: None,
             candles: Vec::new(),
             chart_status: "".into(),
         };
+
         app.trigger_refresh(cx);
         cx.spawn(async move |this, cx| {
             loop {
@@ -429,18 +604,35 @@ impl MoexMapApp {
             }
         })
         .detach();
+
         app
     }
 
+    fn switch_index(&mut self, index: MarketIndex, cx: &mut Context<Self>) {
+        if self.current_index == index && !self.stocks.is_empty() {
+            return;
+        }
+        self.current_index = index;
+        self.hovered_ticker = None;
+        self.status = format!("Загрузка {}...", index.code()).into();
+        self.trigger_refresh(cx);
+    }
+
     fn trigger_refresh(&mut self, cx: &mut Context<Self>) {
+        let index = self.current_index;
         self.is_loading = true;
         cx.notify();
+
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async { tokio_rt().block_on(fetch_moex_blue_chips()) })
+                .spawn(async move { tokio_rt().block_on(fetch_index_stocks(index)) })
                 .await;
+
             let _ = this.update(cx, |view, cx| {
+                if view.current_index != index {
+                    return;
+                }
                 view.is_loading = false;
                 match res {
                     Ok(data) if !data.is_empty() => {
@@ -450,16 +642,68 @@ impl MoexMapApp {
                             }
                         }
                         view.stocks = data;
-                        view.status = format!("MOEXBC • {} бумаг", view.stocks.len()).into();
+                        view.status =
+                            format!("{} • {} бумаг", index.code(), view.stocks.len()).into();
                     }
                     Ok(_) => {
-                        view.status = "Нет данных от MOEX ISS".into();
+                        view.status = format!("Нет данных по индексу {}", index.code()).into();
                     }
                     Err(e) => {
                         view.status = format!("Ошибка загрузки: {e}").into();
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Поиск по введенному тикеру: если есть в текущем индексе — открывает сразу,
+    /// иначе запрашивает бумагу напрямую с Московской биржи (TQBR).
+    fn open_ticker_from_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_query.trim().to_uppercase();
+        if query.is_empty() {
+            return;
+        }
+
+        if let Some(found) = self
+            .stocks
+            .iter()
+            .find(|s| s.ticker.eq_ignore_ascii_case(&query))
+            .cloned()
+        {
+            self.select_stock(found, cx);
+            return;
+        }
+
+        self.status = format!("Поиск тикера {query} на MOEX...").into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let q = query.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { tokio_rt().block_on(fetch_single_stock(q)) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Some(stock)) => {
+                    view.status = format!(
+                        "{} • {} бумаг",
+                        view.current_index.code(),
+                        view.stocks.len()
+                    )
+                    .into();
+                    view.select_stock(stock, cx);
+                }
+                Ok(None) => {
+                    view.status = format!("Тикер «{query}» не найден на TQBR").into();
+                    cx.notify();
+                }
+                Err(e) => {
+                    view.status = format!("Ошибка поиска {query}: {e}").into();
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -507,7 +751,7 @@ impl MoexMapApp {
         cx.notify();
     }
 
-    /// Встроенное модальное окно с информацией об акции и отмасштабированным графиком
+    /// Встроенное модальное окно с информацией об акции и внутридневным графиком
     fn render_detail_overlay(&self, stock: &StockTile, cx: &mut Context<Self>) -> impl IntoElement {
         let line_color = if stock.change_pct >= 0.0 {
             rgb(0x2ecc59)
@@ -535,6 +779,11 @@ impl MoexMapApp {
 
         let total_points = self.candles.len();
         let date_ticks = build_date_axis_ticks(&self.candles);
+        let weight_label = if stock.weight > 0.0 {
+            format!("Вес в {}: {:.2}%", self.current_index.code(), stock.weight)
+        } else {
+            "Вне текущего индекса (TQBR)".to_string()
+        };
 
         div()
             .id("detail-backdrop")
@@ -601,10 +850,7 @@ impl MoexMapApp {
                                             .v_flex()
                                             .gap_1()
                                             .items_end()
-                                            .child(Label::new(format!(
-                                                "Вес в MOEXBC: {:.2}%",
-                                                stock.weight
-                                            )))
+                                            .child(Label::new(weight_label))
                                             .child(Label::new(format!(
                                                 "Оборот: {:.2} млн ₽",
                                                 stock.volume_rub / 1_000_000.0
@@ -651,7 +897,6 @@ impl MoexMapApp {
                                             .y_tick_format(|v| format!("{v:.2}")),
                                     ),
                                 )
-                                // Дополнительная нижняя шкала дат под осью времени X
                                 .child(
                                     div()
                                         .relative()
@@ -673,7 +918,6 @@ impl MoexMapApp {
                                                 .top_0()
                                                 .left(relative(ratio))
                                                 .items_start()
-                                                // Засечка на дополнительной оси даты
                                                 .child(
                                                     div()
                                                         .w(px(1.0))
@@ -700,7 +944,28 @@ impl Render for MoexMapApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let map_w = f32::from(self.map_size.width);
         let map_h = f32::from(self.map_size.height);
-        let rects = compute_treemap(&self.stocks, map_w, map_h);
+
+        // Фильтруем плитки на карте по введенному тексту поиска (если он не пустой)
+        let filtered_stocks: Vec<StockTile> = if self.search_query.is_empty() {
+            self.stocks.clone()
+        } else {
+            let q = self.search_query.as_str();
+            let matched: Vec<StockTile> = self
+                .stocks
+                .iter()
+                .filter(|s| {
+                    s.ticker.to_uppercase().contains(q) || s.name.to_uppercase().contains(q)
+                })
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                self.stocks.clone()
+            } else {
+                matched
+            }
+        };
+
+        let rects = compute_treemap(&filtered_stocks, map_w, map_h);
         let hovered_stock = self
             .hovered_ticker
             .as_ref()
@@ -714,12 +979,17 @@ impl Render for MoexMapApp {
             .text_color(cx.theme().foreground)
             .border_1()
             .border_color(cx.theme().border)
-            .child(TitleBar::new().child(Label::new("MOEX Blue Chips — Карта рынка")))
+            .child(TitleBar::new().child(Label::new(format!(
+                "{} — Карта рынка",
+                self.current_index.title()
+            ))))
+            // Верхняя панель: статус, информация при наведении, поиск по тикеру, кнопка обновления
             .child(
                 div()
                     .h_flex()
                     .h(px(44.0))
                     .px_3()
+                    .gap_3()
                     .justify_between()
                     .items_center()
                     .bg(cx.theme().secondary)
@@ -730,13 +1000,13 @@ impl Render for MoexMapApp {
                             .h_flex()
                             .gap_2()
                             .items_center()
-                            .child(Badge::new().count(self.stocks.len()))
+                            .child(Badge::new().count(filtered_stocks.len()))
                             .child(Label::new(self.status.clone())),
                     )
                     .child(
                         div()
                             .h_flex()
-                            .gap_3()
+                            .gap_2()
                             .items_center()
                             .when_some(hovered_stock, |el, s| {
                                 el.child(Label::new(format!(
@@ -745,8 +1015,23 @@ impl Render for MoexMapApp {
                                 )))
                             })
                             .child(
+                                div()
+                                    .w(px(170.0))
+                                    .child(Input::new(&self.search_input).small().cleanable(true)),
+                            )
+                            .child(
+                                Button::new("search-btn")
+                                    .small()
+                                    .label("Открыть")
+                                    .disabled(self.search_query.is_empty())
+                                    .on_click(cx.listener(|view, _ev, _win, cx| {
+                                        view.open_ticker_from_search(cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("refresh-btn")
                                     .primary()
+                                    .small()
                                     .label(if self.is_loading {
                                         "Обновление..."
                                     } else {
@@ -759,6 +1044,31 @@ impl Render for MoexMapApp {
                             ),
                     ),
             )
+            // Панель переключения широких и отраслевых индексов
+            .child(
+                div()
+                    .h_flex()
+                    .px_3()
+                    .py_1p5()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .items_center()
+                    .bg(cx.theme().secondary)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .children(MarketIndex::ALL.into_iter().map(|idx| {
+                        let is_active = self.current_index == idx;
+                        let btn =
+                            Button::new(ElementId::Name(format!("idx-{}", idx.code()).into()))
+                                .xsmall()
+                                .label(format!("{} · {}", idx.code(), idx.short_label()))
+                                .on_click(cx.listener(move |view, _ev, _win, cx| {
+                                    view.switch_index(idx, cx);
+                                }));
+                        if is_active { btn.primary() } else { btn }
+                    })),
+            )
+            // Основная рабочая область (карта рынка + модальный оверлей сверху)
             .child(
                 div()
                     .relative()
@@ -891,6 +1201,7 @@ fn main() {
             size(px(1240.0), px(780.0)),
             cx,
         )));
-        open_window(options, cx, |_win, cx| cx.new(MoexMapApp::new)).detach_and_log_err(cx);
+        open_window(options, cx, |win, cx| cx.new(|cx| MoexMapApp::new(win, cx)))
+            .detach_and_log_err(cx);
     });
 }
