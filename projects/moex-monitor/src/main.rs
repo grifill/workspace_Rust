@@ -32,6 +32,7 @@ struct StockTile {
 
 #[derive(Clone, Debug)]
 struct CandlePoint {
+    date_label: SharedString,
     time_label: SharedString,
     close: f64,
 }
@@ -152,6 +153,16 @@ async fn fetch_moex_blue_chips() -> Result<Vec<StockTile>> {
     Ok(stocks)
 }
 
+/// Форматирует дату из "YYYY-MM-DD" в "DD.MM.YYYY"
+fn format_ru_date(iso_date: &str) -> String {
+    let mut parts = iso_date.split('-');
+    if let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) {
+        format!("{d}.{m}.{y}")
+    } else {
+        iso_date.to_string()
+    }
+}
+
 /// Загрузка 10-минутных свечей за последние торги для внутридневного графика
 async fn fetch_intraday_candles(ticker: String) -> Result<Vec<CandlePoint>> {
     let client = reqwest::Client::builder()
@@ -179,15 +190,15 @@ async fn fetch_intraday_candles(ticker: String) -> Result<Vec<CandlePoint>> {
                 row.first().and_then(|v| v.as_str()),
                 row.get(1).and_then(|v| v.as_f64()),
             ) {
-                // Извлекаем время HH:MM из строки формата "YYYY-MM-DD HH:MM:SS"
-                let short_time = begin
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|t| t.get(0..5))
-                    .unwrap_or(begin)
-                    .to_string();
+                let mut parts = begin.split_whitespace();
+                let raw_date = parts.next().unwrap_or("");
+                let raw_time = parts.next().unwrap_or(begin);
+
+                let date_label = format_ru_date(raw_date);
+                let short_time = raw_time.get(0..5).unwrap_or(raw_time).to_string();
 
                 points.push(CandlePoint {
+                    date_label: date_label.into(),
                     time_label: short_time.into(),
                     close,
                 });
@@ -364,6 +375,22 @@ fn color_for_change(pct: f64) -> Rgba {
     Rgba { r, g, b, a: 1.0 }
 }
 
+/// Строит подписи торговых дат вдоль оси X: в точках смены дня (и в начале серии)
+/// возвращает дату (например, "29.12.2026"), а в остальных точках — пустую строку.
+fn build_date_axis_ticks(candles: &[CandlePoint]) -> Vec<(usize, SharedString)> {
+    let mut ticks = Vec::new();
+    let mut prev_date: Option<&str> = None;
+
+    for (idx, point) in candles.iter().enumerate() {
+        let current_date = point.date_label.as_ref();
+        if !current_date.is_empty() && prev_date != Some(current_date) {
+            ticks.push((idx, point.date_label.clone()));
+            prev_date = Some(current_date);
+        }
+    }
+    ticks
+}
+
 // --- 3. Главное окно приложения (карта рынка + встроенная панель графика) ---
 
 struct MoexMapApp {
@@ -506,6 +533,9 @@ impl MoexMapApp {
             (0.0, 100.0)
         };
 
+        let total_points = self.candles.len();
+        let date_ticks = build_date_axis_ticks(&self.candles);
+
         div()
             .id("detail-backdrop")
             .absolute()
@@ -523,7 +553,7 @@ impl MoexMapApp {
                     .id("detail-modal")
                     .v_flex()
                     .w(px(780.0))
-                    .h(px(500.0))
+                    .h(px(520.0))
                     .max_w_full()
                     .max_h_full()
                     .p_4()
@@ -591,9 +621,11 @@ impl MoexMapApp {
                     )
                     .child(
                         div()
+                            .v_flex()
                             .flex_1()
                             .size_full()
                             .p_4()
+                            .gap_1()
                             .rounded_md()
                             .bg(cx.theme().secondary)
                             .border_1()
@@ -606,16 +638,57 @@ impl MoexMapApp {
                             })
                             .when(!self.candles.is_empty(), |el| {
                                 el.child(
-                                    LineChart::new(self.candles.clone())
-                                        .x(|d| d.time_label.clone())
-                                        .y(|d| d.close)
-                                        .linear()
-                                        .stroke(line_color)
-                                        .x_tick_count(7)
-                                        .y_domain(y_min, y_max)
-                                        .y_axis(true)
-                                        .y_tick_count(6)
-                                        .y_tick_format(|v| format!("{v:.2}")),
+                                    div().flex_1().size_full().child(
+                                        LineChart::new(self.candles.clone())
+                                            .x(|d| d.time_label.clone())
+                                            .y(|d| d.close)
+                                            .linear()
+                                            .stroke(line_color)
+                                            .x_tick_count(7)
+                                            .y_domain(y_min, y_max)
+                                            .y_axis(true)
+                                            .y_tick_count(6)
+                                            .y_tick_format(|v| format!("{v:.2}")),
+                                    ),
+                                )
+                                // Дополнительная нижняя шкала дат под осью времени X
+                                .child(
+                                    div()
+                                        .relative()
+                                        .h(px(22.0))
+                                        .w_full()
+                                        .ml(px(52.0))
+                                        .mr(px(12.0))
+                                        .border_t_1()
+                                        .border_color(cx.theme().border)
+                                        .children(date_ticks.into_iter().map(|(idx, date_str)| {
+                                            let ratio = if total_points > 1 {
+                                                (idx as f32) / ((total_points - 1) as f32)
+                                            } else {
+                                                0.0
+                                            };
+                                            div()
+                                                .v_flex()
+                                                .absolute()
+                                                .top_0()
+                                                .left(relative(ratio))
+                                                .items_start()
+                                                // Засечка на дополнительной оси даты
+                                                .child(
+                                                    div()
+                                                        .w(px(1.0))
+                                                        .h(px(4.0))
+                                                        .bg(cx.theme().muted_foreground),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .pl_1()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(date_str),
+                                                )
+                                        })),
                                 )
                             }),
                     ),
@@ -737,7 +810,6 @@ impl Render for MoexMapApp {
                                     self.hovered_ticker.as_deref() == Some(ticker.as_str());
                                 let bg_color = color_for_change(stock.change_pct);
                                 let min_dim = rect.w.min(rect.h);
-                                // Снижены пороги, чтобы MOEX и другие малые плитки показывали цену и %
                                 let show_details = rect.w > 46.0 && rect.h > 34.0;
                                 let show_ticker = rect.w > 26.0 && rect.h > 16.0;
                                 let title_size = (min_dim * 0.22).clamp(10.0, 26.0);
