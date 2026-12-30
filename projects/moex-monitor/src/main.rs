@@ -105,6 +105,59 @@ impl MarketIndex {
     }
 }
 
+/// Читаемые горизонты просмотра графика с автоматическим подбором оптимального интервала свечей
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChartPeriod {
+    Day,
+    Week,
+    Month,
+    Year,
+    FiveYears,
+}
+
+impl ChartPeriod {
+    const ALL: [Self; 5] = [
+        Self::Day,
+        Self::Week,
+        Self::Month,
+        Self::Year,
+        Self::FiveYears,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Day => "За день",
+            Self::Week => "За неделю",
+            Self::Month => "За месяц",
+            Self::Year => "За год",
+            Self::FiveYears => "За 5 лет",
+        }
+    }
+
+    /// Оптимальный интервал MOEX ISS для читаемости линии на каждом горизонте:
+    /// 10 -> 10-мин, 60 -> 1-час, 24 -> 1-день, 7 -> 1-неделя
+    fn iss_interval(self) -> u32 {
+        match self {
+            Self::Day => 10,
+            Self::Week => 60,
+            Self::Month => 60,
+            Self::Year => 24,
+            Self::FiveYears => 7,
+        }
+    }
+
+    /// Количество свечей, покрывающее нужный календарный горизонт
+    fn limit(self) -> u32 {
+        match self {
+            Self::Day => 65,        // ~1 торговая сессия (10-мин свечи)
+            Self::Week => 70,       // ~5 торговых дней (часовые свечи)
+            Self::Month => 280,     // ~21 торговый день (часовые свечи)
+            Self::Year => 255,      // ~252 торговых дня (дневные свечи)
+            Self::FiveYears => 265, // ~260 недель (недельные свечи)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct StockTile {
     ticker: String,
@@ -117,8 +170,12 @@ struct StockTile {
 
 #[derive(Clone, Debug)]
 struct CandlePoint {
-    date_label: SharedString,
-    time_label: SharedString,
+    /// Полная дата "DD.MM.YYYY"
+    full_date: SharedString,
+    /// Год "YYYY" или месяц+год "MM.YYYY" для нижней шкалы
+    period_group: SharedString,
+    /// Подпись точки на основной оси X графика
+    x_label: SharedString,
     close: f64,
 }
 
@@ -239,7 +296,7 @@ async fn fetch_index_stocks(index: MarketIndex) -> Result<Vec<StockTile>> {
     Ok(stocks)
 }
 
-/// Загрузка карточки произвольной бумаги с доски TQBR по тикеру (если её нет в текущем индексе)
+/// Загрузка карточки произвольной бумаги с доски TQBR по тикеру
 async fn fetch_single_stock(ticker: String) -> Result<Option<StockTile>> {
     let client = reqwest::Client::builder()
         .user_agent("moex-monitor/0.1")
@@ -300,32 +357,42 @@ async fn fetch_single_stock(ticker: String) -> Result<Option<StockTile>> {
     }))
 }
 
-/// Форматирует дату из "YYYY-MM-DD" в "DD.MM.YYYY"
-fn format_ru_date(iso_date: &str) -> String {
-    let mut parts = iso_date.split('-');
-    if let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) {
-        format!("{d}.{m}.{y}")
-    } else {
-        iso_date.to_string()
+fn month_short_ru(month: &str) -> &'static str {
+    match month {
+        "01" => "янв",
+        "02" => "фев",
+        "03" => "мар",
+        "04" => "апр",
+        "05" => "май",
+        "06" => "июн",
+        "07" => "июл",
+        "08" => "авг",
+        "09" => "сен",
+        "10" => "окт",
+        "11" => "ноя",
+        "12" => "дек",
+        _ => "",
     }
 }
 
-/// Загрузка 10-минутных свечей за последние торги для внутридневного графика
-async fn fetch_intraday_candles(ticker: String) -> Result<Vec<CandlePoint>> {
+/// Загрузка свечей для выбранного тикера и периода (За день / За неделю / За месяц / За год / За 5 лет)
+async fn fetch_period_candles(ticker: String, period: ChartPeriod) -> Result<Vec<CandlePoint>> {
     let client = reqwest::Client::builder()
         .user_agent("moex-monitor/0.1")
         .timeout(Duration::from_secs(10))
         .build()?;
 
     let host = ["iss", "moex", "com"].join(".");
+    let interval = period.iss_interval();
+    let limit = period.limit();
     let url = format!(
         "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}/candles.json\
          ?iss.meta=off\
          &iss.only=candles\
          &candles.columns=begin,close\
-         &interval=10\
+         &interval={interval}\
          &iss.reverse=true\
-         &limit=65"
+         &limit={limit}"
     );
 
     let resp: IssResponse = client.get(&url).send().await?.json().await?;
@@ -339,21 +406,67 @@ async fn fetch_intraday_candles(ticker: String) -> Result<Vec<CandlePoint>> {
             ) {
                 let mut parts = begin.split_whitespace();
                 let raw_date = parts.next().unwrap_or("");
-                let raw_time = parts.next().unwrap_or(begin);
+                let raw_time = parts.next().unwrap_or("");
 
-                let date_label = format_ru_date(raw_date);
-                let short_time = raw_time.get(0..5).unwrap_or(raw_time).to_string();
+                let mut date_parts = raw_date.split('-');
+                let year = date_parts.next().unwrap_or("");
+                let month = date_parts.next().unwrap_or("");
+                let day = date_parts.next().unwrap_or("");
+
+                let full_date = if !year.is_empty() && !month.is_empty() && !day.is_empty() {
+                    format!("{day}.{month}.{year}")
+                } else {
+                    raw_date.to_string()
+                };
+
+                let short_time = raw_time.get(0..5).unwrap_or("");
+                let mon_ru = month_short_ru(month);
+
+                // Подбираем максимально компактную и читаемую подпись оси X для каждого периода
+                let (x_label, period_group) = match period {
+                    ChartPeriod::Day => {
+                        // Внутри дня: сверху время "14:30", снизу дата "30.12.2026"
+                        (short_time.to_string(), full_date.clone())
+                    }
+                    ChartPeriod::Week => {
+                        // За неделю: сверху "30.12 14:00", снизу "Декабрь 2026" / дата
+                        let lbl = if short_time.is_empty() {
+                            format!("{day}.{month}")
+                        } else {
+                            format!("{day}.{month} {short_time}")
+                        };
+                        let grp = format!("{} {year}", mon_ru);
+                        (lbl, grp)
+                    }
+                    ChartPeriod::Month => {
+                        // За месяц: сверху "15 дек", снизу "дек 2026"
+                        let lbl = format!("{} {mon_ru}", day.trim_start_matches('0'));
+                        let grp = format!("{mon_ru} {year}");
+                        (lbl, grp)
+                    }
+                    ChartPeriod::Year => {
+                        // За год: сверху "15 дек", снизу год "2026"
+                        let lbl = format!("{} {mon_ru}", day.trim_start_matches('0'));
+                        (lbl, year.to_string())
+                    }
+                    ChartPeriod::FiveYears => {
+                        // За 5 лет: сверху "дек 24", снизу год "2024"
+                        let short_y = year.get(2..4).unwrap_or(year);
+                        let lbl = format!("{mon_ru} '{short_y}");
+                        (lbl, year.to_string())
+                    }
+                };
 
                 points.push(CandlePoint {
-                    date_label: date_label.into(),
-                    time_label: short_time.into(),
+                    full_date: full_date.into(),
+                    period_group: period_group.into(),
+                    x_label: x_label.into(),
                     close,
                 });
             }
         }
     }
 
-    // Разворачиваем в хронологическом порядке (слева направо)
     points.reverse();
     Ok(points)
 }
@@ -522,20 +635,63 @@ fn color_for_change(pct: f64) -> Rgba {
     Rgba { r, g, b, a: 1.0 }
 }
 
-/// Строит подписи торговых дат вдоль оси X: в точках смены дня (и в начале серии)
-/// возвращает дату (например, "29.12.2026").
-fn build_date_axis_ticks(candles: &[CandlePoint]) -> Vec<(usize, SharedString)> {
-    let mut ticks = Vec::new();
-    let mut prev_date: Option<&str> = None;
+/// Строит подписи на нижней шкале с защитой от наложения (антиколлизия):
+/// подписи ставятся в точках смены даты/месяца/года, но не ближе минимального порога
+/// по ширине (min_ratio_gap) и с отступом от правого края, чтобы текст никогда не наезжал.
+fn build_scaled_bottom_ticks(
+    candles: &[CandlePoint],
+    period: ChartPeriod,
+) -> Vec<(f32, SharedString)> {
+    let total = candles.len();
+    if total == 0 {
+        return Vec::new();
+    }
+
+    let mut raw_candidates: Vec<(usize, SharedString)> = Vec::new();
+    let mut prev_key: Option<&str> = None;
 
     for (idx, point) in candles.iter().enumerate() {
-        let current_date = point.date_label.as_ref();
-        if !current_date.is_empty() && prev_date != Some(current_date) {
-            ticks.push((idx, point.date_label.clone()));
-            prev_date = Some(current_date);
+        let key = match period {
+            ChartPeriod::Day => point.full_date.as_ref(),
+            _ => point.period_group.as_ref(),
+        };
+        if !key.is_empty() && prev_key != Some(key) {
+            raw_candidates.push((idx, key.to_string().into()));
+            prev_key = Some(key);
         }
     }
-    ticks
+
+    // Минимальный зазор между соседними подписями в долях ширины (16%),
+    // чтобы две подписи гарантированно не накладывались друг на друга
+    let min_ratio_gap = 0.16_f32;
+    // Не ставим новую подпись ближе чем за 12% до правого края, чтобы текст не обрезался
+    let max_right_ratio = 0.88_f32;
+
+    let mut result: Vec<(f32, SharedString)> = Vec::new();
+    let mut last_ratio: Option<f32> = None;
+
+    for (idx, label) in raw_candidates {
+        let ratio = if total > 1 {
+            (idx as f32) / ((total - 1) as f32)
+        } else {
+            0.0
+        };
+
+        if ratio > max_right_ratio {
+            continue;
+        }
+
+        if let Some(prev_r) = last_ratio {
+            if ratio - prev_r < min_ratio_gap {
+                continue;
+            }
+        }
+
+        result.push((ratio, label));
+        last_ratio = Some(ratio);
+    }
+
+    result
 }
 
 // --- 3. Главное окно приложения ---
@@ -553,6 +709,7 @@ struct MoexMapApp {
     _search_sub: Subscription,
     // Встроенное модальное окно деталей акции
     selected_stock: Option<StockTile>,
+    selected_period: ChartPeriod,
     candles: Vec<CandlePoint>,
     chart_status: SharedString,
 }
@@ -588,6 +745,7 @@ impl MoexMapApp {
             search_query: String::new(),
             _search_sub,
             selected_stock: None,
+            selected_period: ChartPeriod::Day,
             candles: Vec::new(),
             chart_status: "".into(),
         };
@@ -710,20 +868,43 @@ impl MoexMapApp {
     }
 
     fn select_stock(&mut self, stock: StockTile, cx: &mut Context<Self>) {
-        let ticker = stock.ticker.clone();
         self.selected_stock = Some(stock);
+        self.load_selected_candles(cx);
+    }
+
+    fn set_period(&mut self, period: ChartPeriod, cx: &mut Context<Self>) {
+        if self.selected_period == period && !self.candles.is_empty() {
+            return;
+        }
+        self.selected_period = period;
+        self.load_selected_candles(cx);
+    }
+
+    fn load_selected_candles(&mut self, cx: &mut Context<Self>) {
+        let Some(stock) = &self.selected_stock else {
+            return;
+        };
+        let ticker = stock.ticker.clone();
+        let period = self.selected_period;
+
         self.candles.clear();
-        self.chart_status = "Загрузка внутридневного графика...".into();
+        self.chart_status = format!("Загрузка графика ({})...", period.label()).into();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let t_clone = ticker.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { tokio_rt().block_on(fetch_intraday_candles(ticker)) })
+                .spawn(async move { tokio_rt().block_on(fetch_period_candles(t_clone, period)) })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if view.selected_stock.is_none() {
+                let is_same_context = view
+                    .selected_stock
+                    .as_ref()
+                    .is_some_and(|s| s.ticker == ticker)
+                    && view.selected_period == period;
+                if !is_same_context {
                     return;
                 }
                 match res {
@@ -732,7 +913,7 @@ impl MoexMapApp {
                         view.chart_status = "".into();
                     }
                     Ok(_) => {
-                        view.chart_status = "Нет свечных данных за сессию".into();
+                        view.chart_status = "Нет данных за выбранный период".into();
                     }
                     Err(e) => {
                         view.chart_status = format!("Ошибка загрузки графика: {e}").into();
@@ -751,9 +932,27 @@ impl MoexMapApp {
         cx.notify();
     }
 
-    /// Встроенное модальное окно с информацией об акции и внутридневным графиком
+    /// Встроенное модальное окно с информацией об акции, выбором периода и отмасштабированным графиком
     fn render_detail_overlay(&self, stock: &StockTile, cx: &mut Context<Self>) -> impl IntoElement {
-        let line_color = if stock.change_pct >= 0.0 {
+        // Расчет изменения цены за выбранный период по первой и последней точке графика
+        let period_change_pct =
+            if let (Some(first), Some(last)) = (self.candles.first(), self.candles.last()) {
+                if first.close > 0.0 {
+                    Some(((last.close - first.close) / first.close) * 100.0)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let display_change_pct = if self.selected_period == ChartPeriod::Day {
+            stock.change_pct
+        } else {
+            period_change_pct.unwrap_or(stock.change_pct)
+        };
+
+        let line_color = if display_change_pct >= 0.0 {
             rgb(0x2ecc59)
         } else {
             rgb(0xf63538)
@@ -777,8 +976,24 @@ impl MoexMapApp {
             (0.0, 100.0)
         };
 
-        let total_points = self.candles.len();
-        let date_ticks = build_date_axis_ticks(&self.candles);
+        // Не более 5-6 подписей по оси X, чтобы текст никогда не слипался
+        let x_ticks = match self.selected_period {
+            ChartPeriod::Day => 6,
+            ChartPeriod::Week => 5,
+            ChartPeriod::Month => 6,
+            ChartPeriod::Year => 6,
+            ChartPeriod::FiveYears => 6,
+        };
+
+        let bottom_ticks = build_scaled_bottom_ticks(&self.candles, self.selected_period);
+        let date_range_label = match (self.candles.first(), self.candles.last()) {
+            (Some(first), Some(last)) if first.full_date != last.full_date => {
+                format!("{} — {}", first.full_date, last.full_date)
+            }
+            (Some(first), _) => first.full_date.to_string(),
+            _ => String::new(),
+        };
+
         let weight_label = if stock.weight > 0.0 {
             format!("Вес в {}: {:.2}%", self.current_index.code(), stock.weight)
         } else {
@@ -801,8 +1016,8 @@ impl MoexMapApp {
                 div()
                     .id("detail-modal")
                     .v_flex()
-                    .w(px(780.0))
-                    .h(px(520.0))
+                    .w(px(840.0))
+                    .h(px(550.0))
                     .max_w_full()
                     .max_h_full()
                     .p_4()
@@ -815,6 +1030,7 @@ impl MoexMapApp {
                     .on_click(|_ev, _win, cx| {
                         cx.stop_propagation();
                     })
+                    // Верхняя карточка с котировками
                     .child(
                         div()
                             .h_flex()
@@ -836,8 +1052,11 @@ impl MoexMapApp {
                                             .child(format!("{} ({})", stock.name, stock.ticker)),
                                     )
                                     .child(Label::new(format!(
-                                        "Цена: {:.2} ₽ ({:+.2}%)",
-                                        stock.price, stock.change_pct
+                                        "Цена: {:.2} ₽ • Сегодня: {:+.2}% • {}: {:+.2}%",
+                                        stock.price,
+                                        stock.change_pct,
+                                        self.selected_period.label(),
+                                        display_change_pct
                                     ))),
                             )
                             .child(
@@ -865,6 +1084,37 @@ impl MoexMapApp {
                                     ),
                             ),
                     )
+                    // Панель выбора горизонта просмотра: За день / За неделю / За месяц / За год / За 5 лет
+                    .child(
+                        div()
+                            .h_flex()
+                            .justify_between()
+                            .items_center()
+                            .px_1()
+                            .child(div().h_flex().gap_1p5().items_center().children(
+                                ChartPeriod::ALL.into_iter().map(|period| {
+                                    let is_active = self.selected_period == period;
+                                    let btn = Button::new(ElementId::Name(
+                                        format!("period-{}", period.label()).into(),
+                                    ))
+                                    .small()
+                                    .label(period.label())
+                                    .on_click(cx.listener(move |view, _ev, _win, cx| {
+                                        view.set_period(period, cx);
+                                    }));
+                                    if is_active { btn.primary() } else { btn }
+                                }),
+                            ))
+                            .when(!date_range_label.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(date_range_label),
+                                )
+                            }),
+                    )
+                    // Область графика с отмасштабированной нижней шкалой периодов
                     .child(
                         div()
                             .v_flex()
@@ -886,17 +1136,18 @@ impl MoexMapApp {
                                 el.child(
                                     div().flex_1().size_full().child(
                                         LineChart::new(self.candles.clone())
-                                            .x(|d| d.time_label.clone())
+                                            .x(|d| d.x_label.clone())
                                             .y(|d| d.close)
                                             .linear()
                                             .stroke(line_color)
-                                            .x_tick_count(7)
+                                            .x_tick_count(x_ticks)
                                             .y_domain(y_min, y_max)
                                             .y_axis(true)
                                             .y_tick_count(6)
                                             .y_tick_format(|v| format!("{v:.2}")),
                                     ),
                                 )
+                                // Дополнительная шкала периодов/дат с защитой от наложения
                                 .child(
                                     div()
                                         .relative()
@@ -906,33 +1157,30 @@ impl MoexMapApp {
                                         .mr(px(12.0))
                                         .border_t_1()
                                         .border_color(cx.theme().border)
-                                        .children(date_ticks.into_iter().map(|(idx, date_str)| {
-                                            let ratio = if total_points > 1 {
-                                                (idx as f32) / ((total_points - 1) as f32)
-                                            } else {
-                                                0.0
-                                            };
-                                            div()
-                                                .v_flex()
-                                                .absolute()
-                                                .top_0()
-                                                .left(relative(ratio))
-                                                .items_start()
-                                                .child(
-                                                    div()
-                                                        .w(px(1.0))
-                                                        .h(px(4.0))
-                                                        .bg(cx.theme().muted_foreground),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .pl_1()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(date_str),
-                                                )
-                                        })),
+                                        .children(bottom_ticks.into_iter().map(
+                                            |(ratio, label_str)| {
+                                                div()
+                                                    .v_flex()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left(relative(ratio))
+                                                    .items_start()
+                                                    .child(
+                                                        div()
+                                                            .w(px(1.0))
+                                                            .h(px(4.0))
+                                                            .bg(cx.theme().muted_foreground),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .pl_1()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(label_str),
+                                                    )
+                                            },
+                                        )),
                                 )
                             }),
                     ),
