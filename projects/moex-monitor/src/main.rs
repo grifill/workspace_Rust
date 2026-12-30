@@ -422,35 +422,27 @@ async fn fetch_period_candles(ticker: String, period: ChartPeriod) -> Result<Vec
                 let short_time = raw_time.get(0..5).unwrap_or("");
                 let mon_ru = month_short_ru(month);
 
-                // Подбираем максимально компактную и читаемую подпись оси X для каждого периода
                 let (x_label, period_group) = match period {
-                    ChartPeriod::Day => {
-                        // Внутри дня: сверху время "14:30", снизу дата "30.12.2026"
-                        (short_time.to_string(), full_date.clone())
-                    }
+                    ChartPeriod::Day => (short_time.to_string(), full_date.clone()),
                     ChartPeriod::Week => {
-                        // За неделю: сверху "30.12 14:00", снизу "Декабрь 2026" / дата
                         let lbl = if short_time.is_empty() {
                             format!("{day}.{month}")
                         } else {
                             format!("{day}.{month} {short_time}")
                         };
-                        let grp = format!("{} {year}", mon_ru);
+                        let grp = format!("{mon_ru} {year}");
                         (lbl, grp)
                     }
                     ChartPeriod::Month => {
-                        // За месяц: сверху "15 дек", снизу "дек 2026"
                         let lbl = format!("{} {mon_ru}", day.trim_start_matches('0'));
                         let grp = format!("{mon_ru} {year}");
                         (lbl, grp)
                     }
                     ChartPeriod::Year => {
-                        // За год: сверху "15 дек", снизу год "2026"
                         let lbl = format!("{} {mon_ru}", day.trim_start_matches('0'));
                         (lbl, year.to_string())
                     }
                     ChartPeriod::FiveYears => {
-                        // За 5 лет: сверху "дек 24", снизу год "2024"
                         let short_y = year.get(2..4).unwrap_or(year);
                         let lbl = format!("{mon_ru} '{short_y}");
                         (lbl, year.to_string())
@@ -471,7 +463,7 @@ async fn fetch_period_candles(ticker: String, period: ChartPeriod) -> Result<Vec
     Ok(points)
 }
 
-// --- 2. Точный Squarified Treemap ---
+// --- 2. Точный Squarified Treemap (пиксель-в-пиксель без белых щелей) ---
 
 fn compute_treemap(stocks: &[StockTile], width: f32, height: f32) -> Vec<LayoutRect> {
     if stocks.is_empty() || width <= 1.0 || height <= 1.0 {
@@ -527,43 +519,48 @@ fn squarify(
 
         let horizontal = w >= h;
         let is_last_row = row_end == stocks.len();
+        let total_span = if horizontal { h } else { w };
+
         let row_thickness = if is_last_row {
             if horizontal { w } else { h }
+        } else if total_span > 0.0 {
+            ((row_sum / (total_span as f64)) as f32).min(if horizontal { w } else { h })
         } else {
-            ((row_sum / short_side) as f32).min(if horizontal { w } else { h })
+            0.0
         };
 
         let mut offset = 0.0_f32;
-        let total_span = if horizontal { h } else { w };
 
         for i in idx..row_end {
             let is_last_in_row = i + 1 == row_end;
             let item_len = if is_last_in_row {
                 (total_span - offset).max(0.0)
             } else if row_sum > 0.0 {
-                (((areas[i] / row_sum) * short_side) as f32).min((total_span - offset).max(0.0))
+                (((areas[i] / row_sum) * (total_span as f64)) as f32)
+                    .min((total_span - offset).max(0.0))
             } else {
                 0.0
             };
 
-            let rect = if horizontal {
-                LayoutRect {
-                    x,
-                    y: y + offset,
-                    w: row_thickness,
-                    h: item_len,
-                    stock: stocks[i].clone(),
-                }
+            let (raw_x, raw_y, raw_w, raw_h) = if horizontal {
+                (x, y + offset, row_thickness, item_len)
             } else {
-                LayoutRect {
-                    x: x + offset,
-                    y,
-                    w: item_len,
-                    h: row_thickness,
-                    stock: stocks[i].clone(),
-                }
+                (x + offset, y, item_len, row_thickness)
             };
-            out.push(rect);
+
+            // Округляем границы до целых пикселей, чтобы соседние плитки стыковались без белых зазоров
+            let x1 = raw_x.round();
+            let y1 = raw_y.round();
+            let x2 = (raw_x + raw_w).round();
+            let y2 = (raw_y + raw_h).round();
+
+            out.push(LayoutRect {
+                x: x1,
+                y: y1,
+                w: (x2 - x1).max(0.0),
+                h: (y2 - y1).max(0.0),
+                stock: stocks[i].clone(),
+            });
             offset += item_len;
         }
 
@@ -635,9 +632,7 @@ fn color_for_change(pct: f64) -> Rgba {
     Rgba { r, g, b, a: 1.0 }
 }
 
-/// Строит подписи на нижней шкале с защитой от наложения (антиколлизия):
-/// подписи ставятся в точках смены даты/месяца/года, но не ближе минимального порога
-/// по ширине (min_ratio_gap) и с отступом от правого края, чтобы текст никогда не наезжал.
+/// Строит подписи на нижней шкале с защитой от наложения (антиколлизия)
 fn build_scaled_bottom_ticks(
     candles: &[CandlePoint],
     period: ChartPeriod,
@@ -661,10 +656,7 @@ fn build_scaled_bottom_ticks(
         }
     }
 
-    // Минимальный зазор между соседними подписями в долях ширины (16%),
-    // чтобы две подписи гарантированно не накладывались друг на друга
     let min_ratio_gap = 0.16_f32;
-    // Не ставим новую подпись ближе чем за 12% до правого края, чтобы текст не обрезался
     let max_right_ratio = 0.88_f32;
 
     let mut result: Vec<(f32, SharedString)> = Vec::new();
@@ -816,8 +808,6 @@ impl MoexMapApp {
         .detach();
     }
 
-    /// Поиск по введенному тикеру: если есть в текущем индексе — открывает сразу,
-    /// иначе запрашивает бумагу напрямую с Московской биржи (TQBR).
     fn open_ticker_from_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search_query.trim().to_uppercase();
         if query.is_empty() {
@@ -934,7 +924,6 @@ impl MoexMapApp {
 
     /// Встроенное модальное окно с информацией об акции, выбором периода и отмасштабированным графиком
     fn render_detail_overlay(&self, stock: &StockTile, cx: &mut Context<Self>) -> impl IntoElement {
-        // Расчет изменения цены за выбранный период по первой и последней точке графика
         let period_change_pct =
             if let (Some(first), Some(last)) = (self.candles.first(), self.candles.last()) {
                 if first.close > 0.0 {
@@ -976,7 +965,6 @@ impl MoexMapApp {
             (0.0, 100.0)
         };
 
-        // Не более 5-6 подписей по оси X, чтобы текст никогда не слипался
         let x_ticks = match self.selected_period {
             ChartPeriod::Day => 6,
             ChartPeriod::Week => 5,
@@ -1030,7 +1018,6 @@ impl MoexMapApp {
                     .on_click(|_ev, _win, cx| {
                         cx.stop_propagation();
                     })
-                    // Верхняя карточка с котировками
                     .child(
                         div()
                             .h_flex()
@@ -1084,7 +1071,6 @@ impl MoexMapApp {
                                     ),
                             ),
                     )
-                    // Панель выбора горизонта просмотра: За день / За неделю / За месяц / За год / За 5 лет
                     .child(
                         div()
                             .h_flex()
@@ -1114,7 +1100,6 @@ impl MoexMapApp {
                                 )
                             }),
                     )
-                    // Область графика с отмасштабированной нижней шкалой периодов
                     .child(
                         div()
                             .v_flex()
@@ -1147,7 +1132,6 @@ impl MoexMapApp {
                                             .y_tick_format(|v| format!("{v:.2}")),
                                     ),
                                 )
-                                // Дополнительная шкала периодов/дат с защитой от наложения
                                 .child(
                                     div()
                                         .relative()
@@ -1193,7 +1177,6 @@ impl Render for MoexMapApp {
         let map_w = f32::from(self.map_size.width);
         let map_h = f32::from(self.map_size.height);
 
-        // Фильтруем плитки на карте по введенному тексту поиска (если он не пустой)
         let filtered_stocks: Vec<StockTile> = if self.search_query.is_empty() {
             self.stocks.clone()
         } else {
@@ -1329,6 +1312,7 @@ impl Render for MoexMapApp {
                             .relative()
                             .size_full()
                             .rounded_md()
+                            .bg(rgb(0x181a20))
                             .overflow_hidden()
                             .child(
                                 canvas(
