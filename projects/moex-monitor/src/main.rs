@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable, Sizable as _, StyledExt, TitleBar,
     badge::Badge,
@@ -10,9 +10,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn tokio_rt() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -34,10 +34,26 @@ enum MarketIndex {
     MoexTn,
     MoexCh,
     MoexRe,
+    Other,
 }
 
 impl MarketIndex {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
+        Self::MoexBc,
+        Self::Imoex,
+        Self::MoexOg,
+        Self::MoexFn,
+        Self::MoexMm,
+        Self::MoexCn,
+        Self::MoexIt,
+        Self::MoexEu,
+        Self::MoexTn,
+        Self::MoexCh,
+        Self::MoexRe,
+        Self::Other,
+    ];
+
+    const INDEXED: [Self; 11] = [
         Self::MoexBc,
         Self::Imoex,
         Self::MoexOg,
@@ -64,6 +80,7 @@ impl MarketIndex {
             Self::MoexTn => "MOEXTN",
             Self::MoexCh => "MOEXCH",
             Self::MoexRe => "MOEXRE",
+            Self::Other => "OTHER",
         }
     }
 
@@ -80,6 +97,7 @@ impl MarketIndex {
             Self::MoexTn => "Транспорт",
             Self::MoexCh => "Химия",
             Self::MoexRe => "Недвиж.",
+            Self::Other => "Вне индексов",
         }
     }
 
@@ -96,11 +114,12 @@ impl MarketIndex {
             Self::MoexTn => "MOEXTN (Транспорт)",
             Self::MoexCh => "MOEXCH (Химия и нефтехимия)",
             Self::MoexRe => "MOEXRE (Недвижимость)",
+            Self::Other => "Бумаги вне индексов (TQBR)",
         }
     }
 }
 
-/// Читаемые горизонты просмотра графика с автоматическим подбором оптимального интервала свечей
+/// Читаемые горизонты просмотра графика с точным календарным диапазоном (from)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChartPeriod {
     Day,
@@ -141,16 +160,39 @@ impl ChartPeriod {
         }
     }
 
-    /// Количество свечей, покрывающее нужный календарный горизонт
-    fn limit(self) -> u32 {
+    /// Календарная глубина в днях для параметра `from=YYYY-MM-DD`
+    fn lookback_days(self) -> u64 {
         match self {
-            Self::Day => 65,        // ~1 торговая сессия (10-мин свечи)
-            Self::Week => 70,       // ~5 торговых дней (часовые свечи)
-            Self::Month => 280,     // ~21 торговый день (часовые свечи)
-            Self::Year => 255,      // ~252 торговых дня (дневные свечи)
-            Self::FiveYears => 265, // ~260 недель (недельные свечи)
+            Self::Day => 5,  // с запасом на выходные/праздники, чтобы захватить последнюю сессию
+            Self::Week => 8, // ровно 1 календарная неделя
+            Self::Month => 31, // ровно 1 календарный месяц
+            Self::Year => 366, // 1 год
+            Self::FiveYears => 1827, // 5 лет
         }
     }
+}
+
+fn format_date_days_ago(days_ago: u64) -> String {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // Сдвиг +3 часа (MSK) и отсчёт дней назад
+    let target_days = (now_secs + 3 * 3600) / 86_400 - days_ago;
+
+    // Алгоритм Ховарда Хиннанто для перевода Unix-дней в (год, месяц, день)
+    let z = target_days as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{m:02}-{d:02}")
 }
 
 #[derive(Clone, Debug)]
@@ -167,7 +209,7 @@ struct StockTile {
 struct CandlePoint {
     /// Полная дата "DD.MM.YYYY"
     full_date: SharedString,
-    /// Год "YYYY" или месяц+год "MM.YYYY" для нижней шкалы
+    /// Год "YYYY" или месяц+год для нижней шкалы
     period_group: SharedString,
     /// Подпись точки на основной оси X графика
     x_label: SharedString,
@@ -197,26 +239,74 @@ struct IssResponse {
 
 #[derive(Deserialize)]
 struct IssBlock {
+    #[serde(default)]
     data: Vec<Vec<serde_json::Value>>,
 }
 
-async fn fetch_index_stocks(index: MarketIndex) -> Result<Vec<StockTile>> {
-    let client = reqwest::Client::builder()
-        .user_agent("moex-monitor/0.1")
-        .timeout(Duration::from_secs(10))
-        .build()?;
+fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(Into::into)
+}
 
+async fn get_iss_json(client: &reqwest::Client, url: &str) -> Result<IssResponse> {
+    let resp = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
+        .header(reqwest::header::ACCEPT_LANGUAGE, "ru-RU,ru;q=0.9,en;q=0.8")
+        .send()
+        .await
+        .with_context(|| format!("Запрос к {url}"))?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
+    let bytes = resp
+        .bytes()
+        .await
+        .with_context(|| format!("Чтение ответа от {url}"))?;
+
+    if !status.is_success() {
+        let snippet = String::from_utf8_lossy(&bytes);
+        let preview: String = snippet.chars().take(160).collect();
+        anyhow::bail!("HTTP {status}: {preview}");
+    }
+
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|pos| &bytes[pos..])
+        .unwrap_or(&bytes);
+
+    serde_json::from_slice::<IssResponse>(trimmed).with_context(|| {
+        let snippet = String::from_utf8_lossy(trimmed);
+        let preview: String = snippet.chars().take(120).collect();
+        format!(
+            "Некорректный JSON (type={content_type}, len={}): {preview}",
+            bytes.len()
+        )
+    })
+}
+
+async fn fetch_index_stocks(index: MarketIndex) -> Result<Vec<StockTile>> {
+    if index == MarketIndex::Other {
+        return fetch_other_stocks().await;
+    }
+
+    let client = build_http_client(10)?;
     let host = ["iss", "moex", "com"].join(".");
     let index_code = index.code();
 
     let index_url = format!(
-        "https://{host}/iss/statistics/engines/stock/markets/index/analytics/{index_code}.json\
-         ?iss.meta=off\
-         &iss.only=analytics\
-         &analytics.columns=ticker,shortnames,weight\
-         &limit=100"
+        "https://{host}/iss/statistics/engines/stock/markets/index/analytics/{index_code}.json?iss.meta=off&iss.only=analytics&analytics.columns=ticker,shortnames,weight&limit=100"
     );
-    let index_resp: IssResponse = client.get(&index_url).send().await?.json().await?;
+    let index_resp = get_iss_json(&client, &index_url).await?;
 
     let mut weights: HashMap<String, (String, f64)> = HashMap::new();
     if let Some(analytics) = index_resp.analytics {
@@ -236,13 +326,9 @@ async fn fetch_index_stocks(index: MarketIndex) -> Result<Vec<StockTile>> {
     }
 
     let quotes_url = format!(
-        "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities.json\
-         ?iss.meta=off\
-         &iss.only=securities,marketdata\
-         &securities.columns=SECID,PREVPRICE\
-         &marketdata.columns=SECID,LAST,LASTTOPREVPRICE,VALTODAY"
+        "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities.json?iss.meta=off&iss.only=securities,marketdata&securities.columns=SECID,PREVPRICE&marketdata.columns=SECID,LAST,LASTTOPREVPRICE,VALTODAY"
     );
-    let quotes_resp: IssResponse = client.get(&quotes_url).send().await?.json().await?;
+    let quotes_resp = get_iss_json(&client, &quotes_url).await?;
 
     let mut prev_prices: HashMap<String, f64> = HashMap::new();
     if let Some(sec) = quotes_resp.securities {
@@ -291,23 +377,94 @@ async fn fetch_index_stocks(index: MarketIndex) -> Result<Vec<StockTile>> {
     Ok(stocks)
 }
 
+/// Загрузка всех акций с доски TQBR, не входящих ни в один из отслеживаемых индексов
+async fn fetch_other_stocks() -> Result<Vec<StockTile>> {
+    let client = build_http_client(15)?;
+    let host = ["iss", "moex", "com"].join(".");
+
+    let quotes_url = format!(
+        "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities.json?iss.meta=off&iss.only=securities,marketdata&securities.columns=SECID,SHORTNAME,PREVPRICE&marketdata.columns=SECID,LAST,LASTTOPREVPRICE,VALTODAY"
+    );
+    let quotes_resp = get_iss_json(&client, &quotes_url).await?;
+
+    let mut indexed_tickers: HashSet<String> = HashSet::new();
+    for idx in MarketIndex::INDEXED {
+        let index_url = format!(
+            "https://{host}/iss/statistics/engines/stock/markets/index/analytics/{}.json?iss.meta=off&iss.only=analytics&analytics.columns=ticker&limit=100",
+            idx.code()
+        );
+        if let Ok(parsed) = get_iss_json(&client, &index_url).await {
+            if let Some(analytics) = parsed.analytics {
+                for row in analytics.data {
+                    if let Some(ticker) = row.first().and_then(|v| v.as_str()) {
+                        indexed_tickers.insert(ticker.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sec_info: HashMap<String, (String, f64)> = HashMap::new();
+    if let Some(sec) = quotes_resp.securities {
+        for row in sec.data {
+            if let Some(secid) = row.first().and_then(|v| v.as_str()) {
+                let name = row
+                    .get(1)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(secid)
+                    .to_string();
+                let prev = row.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                sec_info.insert(secid.to_string(), (name, prev));
+            }
+        }
+    }
+
+    let mut stocks = Vec::new();
+    if let Some(md) = quotes_resp.marketdata {
+        for row in md.data {
+            let Some(secid) = row.first().and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if indexed_tickers.contains(secid) {
+                continue;
+            }
+            let Some((name, prev_price)) = sec_info.get(secid) else {
+                continue;
+            };
+
+            let price = row.get(1).and_then(|v| v.as_f64()).unwrap_or(*prev_price);
+            let change_pct = row.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let volume_rub = row.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+            stocks.push(StockTile {
+                ticker: secid.to_string(),
+                name: name.clone(),
+                price,
+                change_pct,
+                weight: 0.0,
+                volume_rub,
+            });
+        }
+    }
+
+    stocks.sort_by(|a, b| {
+        b.volume_rub
+            .partial_cmp(&a.volume_rub)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    Ok(stocks)
+}
+
 /// Загрузка карточки произвольной бумаги с доски TQBR по тикеру
 async fn fetch_single_stock(ticker: String) -> Result<Option<StockTile>> {
-    let client = reqwest::Client::builder()
-        .user_agent("moex-monitor/0.1")
-        .timeout(Duration::from_secs(10))
-        .build()?;
-
+    let client = build_http_client(10)?;
     let host = ["iss", "moex", "com"].join(".");
     let url = format!(
-        "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}.json\
-         ?iss.meta=off\
-         &iss.only=securities,marketdata\
-         &securities.columns=SECID,SHORTNAME,PREVPRICE\
-         &marketdata.columns=SECID,LAST,LASTTOPREVPRICE,VALTODAY"
+        "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}.json?iss.meta=off&iss.only=securities,marketdata&securities.columns=SECID,SHORTNAME,PREVPRICE&marketdata.columns=SECID,LAST,LASTTOPREVPRICE,VALTODAY"
     );
 
-    let resp: IssResponse = client.get(&url).send().await?.json().await?;
+    let resp = get_iss_json(&client, &url).await?;
     let mut name = ticker.clone();
     let mut prev_price = 0.0;
     let mut found_sec = false;
@@ -370,91 +527,113 @@ fn month_short_ru(month: &str) -> &'static str {
     }
 }
 
-/// Загрузка свечей для выбранного тикера и периода (За день / За неделю / За месяц / За год / За 5 лет)
+/// Загрузка свечей с пагинацией по `start` и точным календарным параметром `from`
+/// (обходит ограничение MOEX ISS в максимум 500 свечей за один запрос без пагинации)
 async fn fetch_period_candles(ticker: String, period: ChartPeriod) -> Result<Vec<CandlePoint>> {
-    let client = reqwest::Client::builder()
-        .user_agent("moex-monitor/0.1")
-        .timeout(Duration::from_secs(10))
-        .build()?;
-
+    let client = build_http_client(12)?;
     let host = ["iss", "moex", "com"].join(".");
     let interval = period.iss_interval();
-    let limit = period.limit();
-    let url = format!(
-        "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}/candles.json\
-         ?iss.meta=off\
-         &iss.only=candles\
-         &candles.columns=begin,close\
-         &interval={interval}\
-         &iss.reverse=true\
-         &limit={limit}"
-    );
+    let from_date = format_date_days_ago(period.lookback_days());
 
-    let resp: IssResponse = client.get(&url).send().await?.json().await?;
-    let mut points = Vec::new();
+    let mut raw_rows: Vec<(String, f64)> = Vec::new();
+    let mut start: usize = 0;
 
-    if let Some(candles) = resp.candles {
+    // Догружаем страницы по 500 записей, пока не соберём весь период от `from_date` до текущего момента
+    for _page in 0..8 {
+        let url = format!(
+            "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}/candles.json?iss.meta=off&iss.only=candles&candles.columns=begin,close&interval={interval}&from={from_date}&start={start}"
+        );
+        let resp = get_iss_json(&client, &url).await?;
+        let Some(candles) = resp.candles else {
+            break;
+        };
+        let batch_len = candles.data.len();
+        if batch_len == 0 {
+            break;
+        }
         for row in candles.data {
             if let (Some(begin), Some(close)) = (
                 row.first().and_then(|v| v.as_str()),
                 row.get(1).and_then(|v| v.as_f64()),
             ) {
-                let mut parts = begin.split_whitespace();
-                let raw_date = parts.next().unwrap_or("");
-                let raw_time = parts.next().unwrap_or("");
+                raw_rows.push((begin.to_string(), close));
+            }
+        }
+        start += batch_len;
+        if batch_len < 500 {
+            break;
+        }
+    }
 
-                let mut date_parts = raw_date.split('-');
-                let year = date_parts.next().unwrap_or("");
-                let month = date_parts.next().unwrap_or("");
-                let day = date_parts.next().unwrap_or("");
-
-                let full_date = if !year.is_empty() && !month.is_empty() && !day.is_empty() {
-                    format!("{day}.{month}.{year}")
-                } else {
-                    raw_date.to_string()
-                };
-
-                let short_time = raw_time.get(0..5).unwrap_or("");
-                let mon_ru = month_short_ru(month);
-
-                let (x_label, period_group) = match period {
-                    ChartPeriod::Day => (short_time.to_string(), full_date.clone()),
-                    ChartPeriod::Week => {
-                        let lbl = if short_time.is_empty() {
-                            format!("{day}.{month}")
-                        } else {
-                            format!("{day}.{month} {short_time}")
-                        };
-                        let grp = format!("{mon_ru} {year}");
-                        (lbl, grp)
-                    }
-                    ChartPeriod::Month => {
-                        let lbl = format!("{} {mon_ru}", day.trim_start_matches('0'));
-                        let grp = format!("{mon_ru} {year}");
-                        (lbl, grp)
-                    }
-                    ChartPeriod::Year => {
-                        let lbl = format!("{} {mon_ru}", day.trim_start_matches('0'));
-                        (lbl, year.to_string())
-                    }
-                    ChartPeriod::FiveYears => {
-                        let short_y = year.get(2..4).unwrap_or(year);
-                        let lbl = format!("{mon_ru} '{short_y}");
-                        (lbl, year.to_string())
-                    }
-                };
-
-                points.push(CandlePoint {
-                    full_date: full_date.into(),
-                    period_group: period_group.into(),
-                    x_label: x_label.into(),
-                    close,
-                });
+    // Для режима "За день" оставляем только свечи последнего доступного торгового дня
+    if period == ChartPeriod::Day {
+        if let Some((last_begin, _)) = raw_rows.last() {
+            let last_day = last_begin
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if !last_day.is_empty() {
+                raw_rows.retain(|(b, _)| b.starts_with(&last_day));
             }
         }
     }
 
-    points.reverse();
+    let mut points = Vec::with_capacity(raw_rows.len());
+    for (begin, close) in raw_rows {
+        let mut parts = begin.split_whitespace();
+        let raw_date = parts.next().unwrap_or("");
+        let raw_time = parts.next().unwrap_or("");
+
+        let mut date_parts = raw_date.split('-');
+        let year = date_parts.next().unwrap_or("");
+        let month = date_parts.next().unwrap_or("");
+        let day = date_parts.next().unwrap_or("");
+
+        let full_date = if !year.is_empty() && !month.is_empty() && !day.is_empty() {
+            format!("{day}.{month}.{year}")
+        } else {
+            raw_date.to_string()
+        };
+
+        let short_time = raw_time.get(0..5).unwrap_or("");
+        let mon_ru = month_short_ru(month);
+
+        let (x_label, period_group) = match period {
+            ChartPeriod::Day => (short_time.to_string(), full_date.clone()),
+            ChartPeriod::Week => {
+                let lbl = if short_time.is_empty() {
+                    format!("{day}.{month}")
+                } else {
+                    format!("{day}.{month} {short_time}")
+                };
+                let grp = format!("{mon_ru} {year}");
+                (lbl, grp)
+            }
+            ChartPeriod::Month => {
+                let lbl = format!("{} {mon_ru}", day.trim_start_matches('0'));
+                let grp = format!("{mon_ru} {year}");
+                (lbl, grp)
+            }
+            ChartPeriod::Year => {
+                let lbl = format!("{} {mon_ru}", day.trim_start_matches('0'));
+                (lbl, year.to_string())
+            }
+            ChartPeriod::FiveYears => {
+                let short_y = year.get(2..4).unwrap_or(year);
+                let lbl = format!("{mon_ru} '{short_y}");
+                (lbl, year.to_string())
+            }
+        };
+
+        points.push(CandlePoint {
+            full_date: full_date.into(),
+            period_group: period_group.into(),
+            x_label: x_label.into(),
+            close,
+        });
+    }
+
     Ok(points)
 }
 
@@ -465,15 +644,29 @@ fn compute_treemap(stocks: &[StockTile], width: f32, height: f32) -> Vec<LayoutR
         return Vec::new();
     }
 
-    let total_weight: f64 = stocks.iter().map(|s| s.weight).sum();
+    // Если у бумаг есть вес в индексе — используем его, иначе строим карту по обороту в рублях
+    let has_index_weights = stocks.iter().any(|s| s.weight > 0.0);
+    let weights: Vec<f64> = if has_index_weights {
+        stocks.iter().map(|s| s.weight).collect()
+    } else {
+        let max_vol = stocks.iter().map(|s| s.volume_rub).fold(0.0_f64, f64::max);
+        let min_floor = if max_vol > 0.0 {
+            (max_vol * 0.002).max(10_000.0)
+        } else {
+            1.0
+        };
+        stocks.iter().map(|s| s.volume_rub.max(min_floor)).collect()
+    };
+
+    let total_weight: f64 = weights.iter().sum();
     if total_weight <= 0.0 {
         return Vec::new();
     }
 
     let total_area = (width * height) as f64;
-    let areas: Vec<f64> = stocks
+    let areas: Vec<f64> = weights
         .iter()
-        .map(|s| (s.weight / total_weight) * total_area)
+        .map(|&w| (w / total_weight) * total_area)
         .collect();
 
     let mut result = Vec::with_capacity(stocks.len());
@@ -794,7 +987,7 @@ impl MoexMapApp {
                         view.status = format!("Нет данных по индексу {}", index.code()).into();
                     }
                     Err(e) => {
-                        view.status = format!("Ошибка загрузки: {e}").into();
+                        view.status = format!("Ошибка загрузки: {e:#}").into();
                     }
                 }
                 cx.notify();
@@ -844,7 +1037,7 @@ impl MoexMapApp {
                     cx.notify();
                 }
                 Err(e) => {
-                    view.status = format!("Ошибка поиска {query}: {e}").into();
+                    view.status = format!("Ошибка поиска {query}: {e:#}").into();
                     cx.notify();
                 }
             });
@@ -901,7 +1094,7 @@ impl MoexMapApp {
                         view.chart_status = "Нет данных за выбранный период".into();
                     }
                     Err(e) => {
-                        view.chart_status = format!("Ошибка загрузки графика: {e}").into();
+                        view.chart_status = format!("Ошибка загрузки графика: {e:#}").into();
                     }
                 }
                 cx.notify();
@@ -980,7 +1173,7 @@ impl MoexMapApp {
         let weight_label = if stock.weight > 0.0 {
             format!("Вес в {}: {:.2}%", self.current_index.code(), stock.weight)
         } else {
-            "Вне текущего индекса (TQBR)".to_string()
+            "Вне индексов (TQBR)".to_string()
         };
 
         div()
@@ -1216,9 +1409,14 @@ impl Render for MoexMapApp {
                             .gap_2()
                             .items_center()
                             .when_some(hovered_stock, |el, s| {
+                                let metric_text = if s.weight > 0.0 {
+                                    format!("Вес: {:.2}%", s.weight)
+                                } else {
+                                    format!("Оборот: {:.2} млн ₽", s.volume_rub / 1_000_000.0)
+                                };
                                 el.child(Label::new(format!(
-                                    "{} ({}) • {:.2} ₽ ({:+.2}%) • Вес: {:.2}%",
-                                    s.ticker, s.name, s.price, s.change_pct, s.weight
+                                    "{} ({}) • {:.2} ₽ ({:+.2}%) • {}",
+                                    s.ticker, s.name, s.price, s.change_pct, metric_text
                                 )))
                             })
                             .child(
