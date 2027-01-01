@@ -11,12 +11,31 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn tokio_rt() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| tokio::runtime::Runtime::new().expect("Не удалось создать Tokio Runtime"))
+}
+
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .pool_max_idle_per_host(12)
+            .tcp_keepalive(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(12))
+            .build()
+            .expect("Не удалось создать HTTP клиент")
+    })
+}
+
+fn indexed_tickers_cache() -> &'static RwLock<Option<(Instant, HashSet<String>)>> {
+    static CACHE: OnceLock<RwLock<Option<(Instant, HashSet<String>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
 }
 
 // --- 1. Модели данных и конфигурации MOEX ISS ---
@@ -148,8 +167,6 @@ impl ChartPeriod {
         }
     }
 
-    /// Оптимальный интервал MOEX ISS для читаемости линии на каждом горизонте:
-    /// 10 -> 10-мин, 60 -> 1-час, 24 -> 1-день, 7 -> 1-неделя
     fn iss_interval(self) -> u32 {
         match self {
             Self::Day => 10,
@@ -160,14 +177,13 @@ impl ChartPeriod {
         }
     }
 
-    /// Календарная глубина в днях для параметра `from=YYYY-MM-DD`
     fn lookback_days(self) -> u64 {
         match self {
-            Self::Day => 5,  // с запасом на выходные/праздники, чтобы захватить последнюю сессию
-            Self::Week => 8, // ровно 1 календарная неделя
-            Self::Month => 31, // ровно 1 календарный месяц
-            Self::Year => 366, // 1 год
-            Self::FiveYears => 1827, // 5 лет
+            Self::Day => 5,
+            Self::Week => 8,
+            Self::Month => 31,
+            Self::Year => 366,
+            Self::FiveYears => 1827,
         }
     }
 }
@@ -195,8 +211,8 @@ fn format_date_days_ago(days_ago: u64) -> String {
 
 #[derive(Clone, Debug)]
 struct StockTile {
-    ticker: String,
-    name: String,
+    ticker: SharedString,
+    name: SharedString,
     price: f64,
     change_pct: f64,
     weight: f64,
@@ -205,11 +221,8 @@ struct StockTile {
 
 #[derive(Clone, Debug)]
 struct CandlePoint {
-    /// Полная дата "DD.MM.YYYY"
     full_date: SharedString,
-    /// Год "YYYY" или месяц+год для нижней шкалы
     period_group: SharedString,
-    /// Подпись точки на основной оси X графика
     x_label: SharedString,
     close: f64,
 }
@@ -220,7 +233,7 @@ struct LayoutRect {
     y: f32,
     w: f32,
     h: f32,
-    stock: StockTile,
+    stock_idx: usize,
 }
 
 #[derive(Deserialize)]
@@ -241,16 +254,8 @@ struct IssBlock {
     data: Vec<Vec<serde_json::Value>>,
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(Into::into)
-}
-
-async fn get_iss_json(client: &reqwest::Client, url: &str) -> Result<IssResponse> {
-    let resp = client
+async fn get_iss_json(url: &str) -> Result<IssResponse> {
+    let resp = http_client()
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
         .header(reqwest::header::ACCEPT_LANGUAGE, "ru-RU,ru;q=0.9,en;q=0.8")
@@ -297,39 +302,39 @@ async fn fetch_index_stocks(index: MarketIndex) -> Result<Vec<StockTile>> {
         return fetch_other_stocks().await;
     }
 
-    let client = build_http_client(10)?;
-    let host = ["iss", "moex", "com"].join(".");
     let index_code = index.code();
-
     let index_url = format!(
-        "https://{host}/iss/statistics/engines/stock/markets/index/analytics/{index_code}.json?iss.meta=off&iss.only=analytics&analytics.columns=ticker,shortnames,weight&limit=100"
+        "https://iss.moex.com/iss/statistics/engines/stock/markets/index/analytics/{index_code}.json?iss.meta=off&iss.only=analytics&analytics.columns=ticker,shortnames,weight&limit=100"
     );
-    let index_resp = get_iss_json(&client, &index_url).await?;
+    let quotes_url = "https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities.json?iss.meta=off&iss.only=securities,marketdata&securities.columns=SECID,PREVPRICE&marketdata.columns=SECID,LAST,LASTTOPREVPRICE,VALTODAY";
 
-    let mut weights: HashMap<String, (String, f64)> = HashMap::new();
+    // Параллельная загрузка состава индекса и котировок TQBR
+    let (index_res, quotes_res) = tokio::join!(get_iss_json(&index_url), get_iss_json(quotes_url));
+    let index_resp = index_res?;
+    let quotes_resp = quotes_res?;
+
+    let mut weights: HashMap<String, (SharedString, f64)> = HashMap::new();
     if let Some(analytics) = index_resp.analytics {
+        weights.reserve(analytics.data.len());
         for row in analytics.data {
             if let (Some(ticker), Some(weight)) = (
                 row.first().and_then(|v| v.as_str()),
                 row.get(2).and_then(|v| v.as_f64()),
             ) {
-                let name = row
+                let name: SharedString = row
                     .get(1)
                     .and_then(|v| v.as_str())
                     .unwrap_or(ticker)
-                    .to_string();
+                    .to_string()
+                    .into();
                 weights.insert(ticker.to_string(), (name, weight));
             }
         }
     }
 
-    let quotes_url = format!(
-        "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities.json?iss.meta=off&iss.only=securities,marketdata&securities.columns=SECID,PREVPRICE&marketdata.columns=SECID,LAST,LASTTOPREVPRICE,VALTODAY"
-    );
-    let quotes_resp = get_iss_json(&client, &quotes_url).await?;
-
     let mut prev_prices: HashMap<String, f64> = HashMap::new();
     if let Some(sec) = quotes_resp.securities {
+        prev_prices.reserve(sec.data.len());
         for row in sec.data {
             if let (Some(secid), Some(prev)) = (
                 row.first().and_then(|v| v.as_str()),
@@ -340,7 +345,7 @@ async fn fetch_index_stocks(index: MarketIndex) -> Result<Vec<StockTile>> {
         }
     }
 
-    let mut stocks = Vec::new();
+    let mut stocks = Vec::with_capacity(weights.len());
     if let Some(md) = quotes_resp.marketdata {
         for row in md.data {
             let Some(secid) = row.first().and_then(|v| v.as_str()) else {
@@ -356,7 +361,7 @@ async fn fetch_index_stocks(index: MarketIndex) -> Result<Vec<StockTile>> {
                 let volume_rub = row.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0);
 
                 stocks.push(StockTile {
-                    ticker: secid.to_string(),
+                    ticker: secid.to_string().into(),
                     name: name.clone(),
                     price,
                     change_pct,
@@ -375,24 +380,30 @@ async fn fetch_index_stocks(index: MarketIndex) -> Result<Vec<StockTile>> {
     Ok(stocks)
 }
 
-/// Загрузка всех ликвидных акций с доски TQBR (с ненулевым дневным оборотом),
-/// не входящих ни в один из отслеживаемых индексов
-async fn fetch_other_stocks() -> Result<Vec<StockTile>> {
-    let client = build_http_client(15)?;
-    let host = ["iss", "moex", "com"].join(".");
+async fn get_all_indexed_tickers() -> HashSet<String> {
+    if let Ok(guard) = indexed_tickers_cache().read() {
+        if let Some((ts, set)) = guard.as_ref() {
+            if ts.elapsed() < Duration::from_secs(600) {
+                return set.clone();
+            }
+        }
+    }
 
-    let quotes_url = format!(
-        "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities.json?iss.meta=off&iss.only=securities,marketdata&securities.columns=SECID,SHORTNAME,PREVPRICE&marketdata.columns=SECID,LAST,LASTTOPREVPRICE,VALTODAY"
-    );
-    let quotes_resp = get_iss_json(&client, &quotes_url).await?;
-
-    let mut indexed_tickers: HashSet<String> = HashSet::new();
+    // Параллельный запрос всех 11 индексов через встроенный tokio::task::JoinSet
+    let mut join_set = tokio::task::JoinSet::new();
     for idx in MarketIndex::INDEXED {
-        let index_url = format!(
-            "https://{host}/iss/statistics/engines/stock/markets/index/analytics/{}.json?iss.meta=off&iss.only=analytics&analytics.columns=ticker&limit=100",
-            idx.code()
-        );
-        if let Ok(parsed) = get_iss_json(&client, &index_url).await {
+        let code = idx.code();
+        join_set.spawn(async move {
+            let url = format!(
+                "https://iss.moex.com/iss/statistics/engines/stock/markets/index/analytics/{code}.json?iss.meta=off&iss.only=analytics&analytics.columns=ticker&limit=100"
+            );
+            get_iss_json(&url).await
+        });
+    }
+
+    let mut indexed_tickers = HashSet::with_capacity(120);
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Ok(parsed)) = res {
             if let Some(analytics) = parsed.analytics {
                 for row in analytics.data {
                     if let Some(ticker) = row.first().and_then(|v| v.as_str()) {
@@ -403,15 +414,36 @@ async fn fetch_other_stocks() -> Result<Vec<StockTile>> {
         }
     }
 
-    let mut sec_info: HashMap<String, (String, f64)> = HashMap::new();
+    if !indexed_tickers.is_empty() {
+        if let Ok(mut guard) = indexed_tickers_cache().write() {
+            *guard = Some((Instant::now(), indexed_tickers.clone()));
+        }
+    }
+
+    indexed_tickers
+}
+
+/// Загрузка всех ликвидных акций с доски TQBR (с ненулевым дневным оборотом),
+/// не входящих ни в один из отслеживаемых индексов
+async fn fetch_other_stocks() -> Result<Vec<StockTile>> {
+    let quotes_url = "https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities.json?iss.meta=off&iss.only=securities,marketdata&securities.columns=SECID,SHORTNAME,PREVPRICE&marketdata.columns=SECID,LAST,LASTTOPREVPRICE,VALTODAY";
+
+    // Параллельно грузим доску TQBR и кэш тикеров из 11 индексов
+    let (quotes_res, indexed_tickers) =
+        tokio::join!(get_iss_json(quotes_url), get_all_indexed_tickers());
+    let quotes_resp = quotes_res?;
+
+    let mut sec_info: HashMap<String, (SharedString, f64)> = HashMap::new();
     if let Some(sec) = quotes_resp.securities {
+        sec_info.reserve(sec.data.len());
         for row in sec.data {
             if let Some(secid) = row.first().and_then(|v| v.as_str()) {
-                let name = row
+                let name: SharedString = row
                     .get(1)
                     .and_then(|v| v.as_str())
                     .unwrap_or(secid)
-                    .to_string();
+                    .to_string()
+                    .into();
                 let prev = row.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0);
                 sec_info.insert(secid.to_string(), (name, prev));
             }
@@ -432,7 +464,6 @@ async fn fetch_other_stocks() -> Result<Vec<StockTile>> {
             };
 
             let volume_rub = row.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0);
-            // Скрываем неликвидные бумаги с нулевым оборотом за день
             if volume_rub <= 0.0 {
                 continue;
             }
@@ -441,7 +472,7 @@ async fn fetch_other_stocks() -> Result<Vec<StockTile>> {
             let change_pct = row.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0);
 
             stocks.push(StockTile {
-                ticker: secid.to_string(),
+                ticker: secid.to_string().into(),
                 name: name.clone(),
                 price,
                 change_pct,
@@ -462,14 +493,12 @@ async fn fetch_other_stocks() -> Result<Vec<StockTile>> {
 
 /// Загрузка карточки произвольной бумаги с доски TQBR по тикеру
 async fn fetch_single_stock(ticker: String) -> Result<Option<StockTile>> {
-    let client = build_http_client(10)?;
-    let host = ["iss", "moex", "com"].join(".");
     let url = format!(
-        "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}.json?iss.meta=off&iss.only=securities,marketdata&securities.columns=SECID,SHORTNAME,PREVPRICE&marketdata.columns=SECID,LAST,LASTTOPREVPRICE,VALTODAY"
+        "https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}.json?iss.meta=off&iss.only=securities,marketdata&securities.columns=SECID,SHORTNAME,PREVPRICE&marketdata.columns=SECID,LAST,LASTTOPREVPRICE,VALTODAY"
     );
 
-    let resp = get_iss_json(&client, &url).await?;
-    let mut name = ticker.clone();
+    let resp = get_iss_json(&url).await?;
+    let mut name: SharedString = ticker.clone().into();
     let mut prev_price = 0.0;
     let mut found_sec = false;
 
@@ -477,7 +506,7 @@ async fn fetch_single_stock(ticker: String) -> Result<Option<StockTile>> {
         if let Some(row) = sec.data.first() {
             found_sec = true;
             if let Some(n) = row.get(1).and_then(|v| v.as_str()) {
-                name = n.to_string();
+                name = n.to_string().into();
             }
             if let Some(p) = row.get(2).and_then(|v| v.as_f64()) {
                 prev_price = p;
@@ -504,7 +533,7 @@ async fn fetch_single_stock(ticker: String) -> Result<Option<StockTile>> {
     }
 
     Ok(Some(StockTile {
-        ticker,
+        ticker: ticker.into(),
         name,
         price,
         change_pct,
@@ -533,8 +562,6 @@ fn month_short_ru(month: &str) -> &'static str {
 
 /// Загрузка свечей с пагинацией по `start` и точным календарным параметром `from`
 async fn fetch_period_candles(ticker: String, period: ChartPeriod) -> Result<Vec<CandlePoint>> {
-    let client = build_http_client(12)?;
-    let host = ["iss", "moex", "com"].join(".");
     let interval = period.iss_interval();
     let from_date = format_date_days_ago(period.lookback_days());
 
@@ -543,9 +570,9 @@ async fn fetch_period_candles(ticker: String, period: ChartPeriod) -> Result<Vec
 
     for _page in 0..8 {
         let url = format!(
-            "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}/candles.json?iss.meta=off&iss.only=candles&candles.columns=begin,close&interval={interval}&from={from_date}&start={start}"
+            "https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}/candles.json?iss.meta=off&iss.only=candles&candles.columns=begin,close&interval={interval}&from={from_date}&start={start}"
         );
-        let resp = get_iss_json(&client, &url).await?;
+        let resp = get_iss_json(&url).await?;
         let Some(candles) = resp.candles else {
             break;
         };
@@ -553,6 +580,7 @@ async fn fetch_period_candles(ticker: String, period: ChartPeriod) -> Result<Vec
         if batch_len == 0 {
             break;
         }
+        raw_rows.reserve(batch_len);
         for row in candles.data {
             if let (Some(begin), Some(close)) = (
                 row.first().and_then(|v| v.as_str()),
@@ -638,14 +666,13 @@ async fn fetch_period_candles(ticker: String, period: ChartPeriod) -> Result<Vec
     Ok(points)
 }
 
-// --- 2. Точный Squarified Treemap (пиксель-в-пиксель без белых щелей) ---
+// --- 2. Точный Squarified Treemap (без клонирования строк при раскладке) ---
 
 fn compute_treemap(stocks: &[StockTile], width: f32, height: f32) -> Vec<LayoutRect> {
     if stocks.is_empty() || width <= 1.0 || height <= 1.0 {
         return Vec::new();
     }
 
-    // Если у бумаг есть вес в индексе — используем его, иначе строим карту по обороту в рублях
     let has_index_weights = stocks.iter().any(|s| s.weight > 0.0);
     let weights: Vec<f64> = if has_index_weights {
         stocks.iter().map(|s| s.weight).collect()
@@ -665,12 +692,11 @@ fn compute_treemap(stocks: &[StockTile], width: f32, height: f32) -> Vec<LayoutR
         .collect();
 
     let mut result = Vec::with_capacity(stocks.len());
-    squarify(stocks, &areas, 0.0, 0.0, width, height, &mut result);
+    squarify(&areas, 0.0, 0.0, width, height, &mut result);
     result
 }
 
 fn squarify(
-    stocks: &[StockTile],
     areas: &[f64],
     mut x: f32,
     mut y: f32,
@@ -679,7 +705,7 @@ fn squarify(
     out: &mut Vec<LayoutRect>,
 ) {
     let mut idx = 0;
-    while idx < stocks.len() {
+    while idx < areas.len() {
         let short_side = w.min(h) as f64;
         if short_side <= 0.0 {
             break;
@@ -688,7 +714,7 @@ fn squarify(
         let mut row_end = idx + 1;
         let mut row_sum = areas[idx];
 
-        while row_end < stocks.len() {
+        while row_end < areas.len() {
             let next_sum = row_sum + areas[row_end];
             if worst_ratio(&areas[idx..row_end], row_sum, short_side)
                 >= worst_ratio(&areas[idx..=row_end], next_sum, short_side)
@@ -701,7 +727,7 @@ fn squarify(
         }
 
         let horizontal = w >= h;
-        let is_last_row = row_end == stocks.len();
+        let is_last_row = row_end == areas.len();
         let total_span = if horizontal { h } else { w };
 
         let row_thickness = if is_last_row {
@@ -731,7 +757,6 @@ fn squarify(
                 (x + offset, y, item_len, row_thickness)
             };
 
-            // Округляем границы до целых пикселей, чтобы соседние плитки стыковались без белых зазоров
             let x1 = raw_x.round();
             let y1 = raw_y.round();
             let x2 = (raw_x + raw_w).round();
@@ -742,7 +767,7 @@ fn squarify(
                 y: y1,
                 w: (x2 - x1).max(0.0),
                 h: (y2 - y1).max(0.0),
-                stock: stocks[i].clone(),
+                stock_idx: i,
             });
             offset += item_len;
         }
@@ -815,7 +840,6 @@ fn color_for_change(pct: f64) -> Rgba {
     Rgba { r, g, b, a: 1.0 }
 }
 
-/// Строит подписи на нижней шкале с защитой от наложения (антиколлизия)
 fn build_scaled_bottom_ticks(
     candles: &[CandlePoint],
     period: ChartPeriod,
@@ -874,9 +898,10 @@ fn build_scaled_bottom_ticks(
 struct MoexMapApp {
     current_index: MarketIndex,
     stocks: Vec<StockTile>,
+    cached_rects: Vec<LayoutRect>,
     status: SharedString,
     is_loading: bool,
-    hovered_ticker: Option<String>,
+    hovered_idx: Option<usize>,
     map_size: Size<Pixels>,
     // Поиск по тикеру
     search_input: Entity<InputState>,
@@ -886,7 +911,10 @@ struct MoexMapApp {
     selected_stock: Option<StockTile>,
     selected_period: ChartPeriod,
     candles: Vec<CandlePoint>,
+    cached_bottom_ticks: Vec<(f32, SharedString)>,
     chart_status: SharedString,
+    // Контроль отмены фоновых задач при закрытии окна
+    _refresh_task: Task<()>,
 }
 
 impl MoexMapApp {
@@ -909,12 +937,29 @@ impl MoexMapApp {
             },
         );
 
+        let refresh_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                if this
+                    .update(cx, |view, cx| {
+                        view.trigger_refresh(cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         let mut app = Self {
             current_index: MarketIndex::MoexBc,
             stocks: Vec::new(),
+            cached_rects: Vec::new(),
             status: "Загрузка MOEXBC...".into(),
             is_loading: true,
-            hovered_ticker: None,
+            hovered_idx: None,
             map_size: size(px(1200.0), px(700.0)),
             search_input,
             search_query: String::new(),
@@ -922,23 +967,19 @@ impl MoexMapApp {
             selected_stock: None,
             selected_period: ChartPeriod::Day,
             candles: Vec::new(),
+            cached_bottom_ticks: Vec::new(),
             chart_status: "".into(),
+            _refresh_task: refresh_task,
         };
 
         app.trigger_refresh(cx);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(30))
-                    .await;
-                let _ = this.update(cx, |view, cx| {
-                    view.trigger_refresh(cx);
-                });
-            }
-        })
-        .detach();
-
         app
+    }
+
+    fn rebuild_layout(&mut self) {
+        let map_w = f32::from(self.map_size.width);
+        let map_h = f32::from(self.map_size.height);
+        self.cached_rects = compute_treemap(&self.stocks, map_w, map_h);
     }
 
     fn switch_index(&mut self, index: MarketIndex, cx: &mut Context<Self>) {
@@ -946,7 +987,7 @@ impl MoexMapApp {
             return;
         }
         self.current_index = index;
-        self.hovered_ticker = None;
+        self.hovered_idx = None;
         self.status = format!("Загрузка {}...", index.code()).into();
         self.trigger_refresh(cx);
     }
@@ -975,11 +1016,17 @@ impl MoexMapApp {
                             }
                         }
                         view.stocks = data;
+                        if view.hovered_idx.is_some_and(|i| i >= view.stocks.len()) {
+                            view.hovered_idx = None;
+                        }
+                        view.rebuild_layout();
                         view.status =
                             format!("{} • {} бумаг", index.code(), view.stocks.len()).into();
                     }
                     Ok(_) => {
                         view.stocks.clear();
+                        view.cached_rects.clear();
+                        view.hovered_idx = None;
                         view.status = if index == MarketIndex::Other {
                             "Нет бумаг вне индексов с ненулевым оборотом (торги закрыты)".into()
                         } else {
@@ -1005,7 +1052,7 @@ impl MoexMapApp {
         if let Some(found) = self
             .stocks
             .iter()
-            .find(|s| s.ticker.eq_ignore_ascii_case(&query))
+            .find(|s| s.ticker.as_ref().eq_ignore_ascii_case(&query))
             .cloned()
         {
             self.select_stock(found, cx);
@@ -1062,10 +1109,11 @@ impl MoexMapApp {
         let Some(stock) = &self.selected_stock else {
             return;
         };
-        let ticker = stock.ticker.clone();
+        let ticker = stock.ticker.to_string();
         let period = self.selected_period;
 
         self.candles.clear();
+        self.cached_bottom_ticks.clear();
         self.chart_status = format!("Загрузка графика ({})...", period.label()).into();
         cx.notify();
 
@@ -1080,13 +1128,14 @@ impl MoexMapApp {
                 let is_same_context = view
                     .selected_stock
                     .as_ref()
-                    .is_some_and(|s| s.ticker == ticker)
+                    .is_some_and(|s| s.ticker.as_ref() == ticker)
                     && view.selected_period == period;
                 if !is_same_context {
                     return;
                 }
                 match res {
                     Ok(points) if !points.is_empty() => {
+                        view.cached_bottom_ticks = build_scaled_bottom_ticks(&points, period);
                         view.candles = points;
                         view.chart_status = "".into();
                     }
@@ -1105,7 +1154,8 @@ impl MoexMapApp {
 
     fn close_stock_detail(&mut self, cx: &mut Context<Self>) {
         self.selected_stock = None;
-        self.candles.clear();
+        self.candles = Vec::new();
+        self.cached_bottom_ticks = Vec::new();
         self.chart_status = "".into();
         cx.notify();
     }
@@ -1161,7 +1211,6 @@ impl MoexMapApp {
             ChartPeriod::FiveYears => 6,
         };
 
-        let bottom_ticks = build_scaled_bottom_ticks(&self.candles, self.selected_period);
         let date_range_label = match (self.candles.first(), self.candles.last()) {
             (Some(first), Some(last)) if first.full_date != last.full_date => {
                 format!("{} — {}", first.full_date, last.full_date)
@@ -1329,13 +1378,13 @@ impl MoexMapApp {
                                         .mr(px(12.0))
                                         .border_t_1()
                                         .border_color(cx.theme().border)
-                                        .children(bottom_ticks.into_iter().map(
+                                        .children(self.cached_bottom_ticks.iter().map(
                                             |(ratio, label_str)| {
                                                 div()
                                                     .v_flex()
                                                     .absolute()
                                                     .top_0()
-                                                    .left(relative(ratio))
+                                                    .left(relative(*ratio))
                                                     .items_start()
                                                     .child(
                                                         div()
@@ -1349,7 +1398,7 @@ impl MoexMapApp {
                                                             .text_xs()
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(cx.theme().muted_foreground)
-                                                            .child(label_str),
+                                                            .child(label_str.clone()),
                                                     )
                                             },
                                         )),
@@ -1362,14 +1411,7 @@ impl MoexMapApp {
 
 impl Render for MoexMapApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let map_w = f32::from(self.map_size.width);
-        let map_h = f32::from(self.map_size.height);
-
-        let rects = compute_treemap(&self.stocks, map_w, map_h);
-        let hovered_stock = self
-            .hovered_ticker
-            .as_ref()
-            .and_then(|t| self.stocks.iter().find(|s| &s.ticker == t));
+        let hovered_stock = self.hovered_idx.and_then(|idx| self.stocks.get(idx));
         let view_entity = cx.entity().clone();
 
         div()
@@ -1379,10 +1421,7 @@ impl Render for MoexMapApp {
             .text_color(cx.theme().foreground)
             .border_1()
             .border_color(cx.theme().border)
-            .child(TitleBar::new().child(Label::new(format!(
-                "{} — Карта рынка",
-                self.current_index.title()
-            ))))
+            .child(TitleBar::new().child(Label::new(format!("{}", self.current_index.title()))))
             // Верхняя панель: статус, информация при наведении, поиск по тикеру, кнопка обновления
             .child(
                 div()
@@ -1503,6 +1542,7 @@ impl Render for MoexMapApp {
                                                     > 0.5
                                             {
                                                 view.map_size = new_size;
+                                                view.rebuild_layout();
                                                 cx.notify();
                                             }
                                         });
@@ -1512,81 +1552,81 @@ impl Render for MoexMapApp {
                                 .absolute()
                                 .size_full(),
                             )
-                            .when(rects.is_empty(), |el| {
+                            .when(self.cached_rects.is_empty(), |el| {
                                 el.flex()
                                     .items_center()
                                     .justify_center()
                                     .child(Label::new(self.status.clone()))
                             })
-                            .children(rects.into_iter().map(|rect| {
-                                let stock = rect.stock.clone();
-                                let ticker = stock.ticker.clone();
-                                let ticker_hover = ticker.clone();
-                                let is_hovered =
-                                    self.hovered_ticker.as_deref() == Some(ticker.as_str());
+                            .children(self.cached_rects.iter().filter_map(|rect| {
+                                let idx = rect.stock_idx;
+                                let stock = self.stocks.get(idx)?;
+                                let is_hovered = self.hovered_idx == Some(idx);
                                 let bg_color = color_for_change(stock.change_pct);
                                 let min_dim = rect.w.min(rect.h);
                                 let show_details = rect.w > 46.0 && rect.h > 34.0;
                                 let show_ticker = rect.w > 26.0 && rect.h > 16.0;
                                 let title_size = (min_dim * 0.22).clamp(10.0, 26.0);
                                 let sub_size = (title_size * 0.68).clamp(9.0, 16.0);
-                                div()
-                                    .id(ElementId::Name(ticker.clone().into()))
-                                    .v_flex()
-                                    .absolute()
-                                    .left(px(rect.x))
-                                    .top(px(rect.y))
-                                    .w(px(rect.w))
-                                    .h(px(rect.h))
-                                    .bg(bg_color)
-                                    .border_1()
-                                    .border_color(if is_hovered {
-                                        rgb(0xffffff)
-                                    } else {
-                                        rgb(0x181a20)
-                                    })
-                                    .text_color(rgb(0xffffff))
-                                    .items_center()
-                                    .justify_center()
-                                    .overflow_hidden()
-                                    .cursor_pointer()
-                                    .on_hover(cx.listener(move |view, hovered, _win, cx| {
-                                        if *hovered {
-                                            view.hovered_ticker = Some(ticker_hover.clone());
-                                        } else if view.hovered_ticker.as_deref()
-                                            == Some(ticker_hover.as_str())
-                                        {
-                                            view.hovered_ticker = None;
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .on_click(cx.listener(move |view, _ev, _win, cx| {
-                                        view.select_stock(stock.clone(), cx);
-                                    }))
-                                    .when(show_ticker, |el| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(title_size))
-                                                .line_height(px(title_size + 2.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .child(ticker),
-                                        )
-                                    })
-                                    .when(show_details, |el| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(sub_size))
-                                                .line_height(px(sub_size + 2.0))
-                                                .child(format!("{:+.2}%", rect.stock.change_pct)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(sub_size))
-                                                .line_height(px(sub_size + 2.0))
-                                                .text_color(rgb(0xe0e4ec))
-                                                .child(format!("{:.2} ₽", rect.stock.price)),
-                                        )
-                                    })
+                                Some(
+                                    div()
+                                        .id(ElementId::Name(stock.ticker.clone()))
+                                        .v_flex()
+                                        .absolute()
+                                        .left(px(rect.x))
+                                        .top(px(rect.y))
+                                        .w(px(rect.w))
+                                        .h(px(rect.h))
+                                        .bg(bg_color)
+                                        .border_1()
+                                        .border_color(if is_hovered {
+                                            rgb(0xffffff)
+                                        } else {
+                                            rgb(0x181a20)
+                                        })
+                                        .text_color(rgb(0xffffff))
+                                        .items_center()
+                                        .justify_center()
+                                        .overflow_hidden()
+                                        .cursor_pointer()
+                                        .on_hover(cx.listener(move |view, hovered, _win, cx| {
+                                            if *hovered {
+                                                view.hovered_idx = Some(idx);
+                                            } else if view.hovered_idx == Some(idx) {
+                                                view.hovered_idx = None;
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .on_click(cx.listener(move |view, _ev, _win, cx| {
+                                            if let Some(s) = view.stocks.get(idx).cloned() {
+                                                view.select_stock(s, cx);
+                                            }
+                                        }))
+                                        .when(show_ticker, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(title_size))
+                                                    .line_height(px(title_size + 2.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child(stock.ticker.clone()),
+                                            )
+                                        })
+                                        .when(show_details, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(sub_size))
+                                                    .line_height(px(sub_size + 2.0))
+                                                    .child(format!("{:+.2}%", stock.change_pct)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(sub_size))
+                                                    .line_height(px(sub_size + 2.0))
+                                                    .text_color(rgb(0xe0e4ec))
+                                                    .child(format!("{:.2} ₽", stock.price)),
+                                            )
+                                        }),
+                                )
                             })),
                     )
                     .when_some(self.selected_stock.as_ref(), |el, stock| {
