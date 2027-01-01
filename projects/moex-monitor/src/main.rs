@@ -114,7 +114,7 @@ impl MarketIndex {
             Self::MoexTn => "MOEXTN (Транспорт)",
             Self::MoexCh => "MOEXCH (Химия и нефтехимия)",
             Self::MoexRe => "MOEXRE (Недвижимость)",
-            Self::Other => "Бумаги вне индексов (TQBR)",
+            Self::Other => "Бумаги вне индексов (TQBR, с оборотом > 0)",
         }
     }
 }
@@ -177,10 +177,8 @@ fn format_date_days_ago(days_ago: u64) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    // Сдвиг +3 часа (MSK) и отсчёт дней назад
     let target_days = (now_secs + 3 * 3600) / 86_400 - days_ago;
 
-    // Алгоритм Ховарда Хиннанто для перевода Unix-дней в (год, месяц, день)
     let z = target_days as i64 + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -377,7 +375,8 @@ async fn fetch_index_stocks(index: MarketIndex) -> Result<Vec<StockTile>> {
     Ok(stocks)
 }
 
-/// Загрузка всех акций с доски TQBR, не входящих ни в один из отслеживаемых индексов
+/// Загрузка всех ликвидных акций с доски TQBR (с ненулевым дневным оборотом),
+/// не входящих ни в один из отслеживаемых индексов
 async fn fetch_other_stocks() -> Result<Vec<StockTile>> {
     let client = build_http_client(15)?;
     let host = ["iss", "moex", "com"].join(".");
@@ -432,9 +431,14 @@ async fn fetch_other_stocks() -> Result<Vec<StockTile>> {
                 continue;
             };
 
+            let volume_rub = row.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            // Скрываем неликвидные бумаги с нулевым оборотом за день
+            if volume_rub <= 0.0 {
+                continue;
+            }
+
             let price = row.get(1).and_then(|v| v.as_f64()).unwrap_or(*prev_price);
             let change_pct = row.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let volume_rub = row.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0);
 
             stocks.push(StockTile {
                 ticker: secid.to_string(),
@@ -528,7 +532,6 @@ fn month_short_ru(month: &str) -> &'static str {
 }
 
 /// Загрузка свечей с пагинацией по `start` и точным календарным параметром `from`
-/// (обходит ограничение MOEX ISS в максимум 500 свечей за один запрос без пагинации)
 async fn fetch_period_candles(ticker: String, period: ChartPeriod) -> Result<Vec<CandlePoint>> {
     let client = build_http_client(12)?;
     let host = ["iss", "moex", "com"].join(".");
@@ -538,7 +541,6 @@ async fn fetch_period_candles(ticker: String, period: ChartPeriod) -> Result<Vec
     let mut raw_rows: Vec<(String, f64)> = Vec::new();
     let mut start: usize = 0;
 
-    // Догружаем страницы по 500 записей, пока не соберём весь период от `from_date` до текущего момента
     for _page in 0..8 {
         let url = format!(
             "https://{host}/iss/engines/stock/markets/shares/boards/TQBR/securities/{ticker}/candles.json?iss.meta=off&iss.only=candles&candles.columns=begin,close&interval={interval}&from={from_date}&start={start}"
@@ -565,7 +567,6 @@ async fn fetch_period_candles(ticker: String, period: ChartPeriod) -> Result<Vec
         }
     }
 
-    // Для режима "За день" оставляем только свечи последнего доступного торгового дня
     if period == ChartPeriod::Day {
         if let Some((last_begin, _)) = raw_rows.last() {
             let last_day = last_begin
@@ -649,13 +650,7 @@ fn compute_treemap(stocks: &[StockTile], width: f32, height: f32) -> Vec<LayoutR
     let weights: Vec<f64> = if has_index_weights {
         stocks.iter().map(|s| s.weight).collect()
     } else {
-        let max_vol = stocks.iter().map(|s| s.volume_rub).fold(0.0_f64, f64::max);
-        let min_floor = if max_vol > 0.0 {
-            (max_vol * 0.002).max(10_000.0)
-        } else {
-            1.0
-        };
-        stocks.iter().map(|s| s.volume_rub.max(min_floor)).collect()
+        stocks.iter().map(|s| s.volume_rub).collect()
     };
 
     let total_weight: f64 = weights.iter().sum();
@@ -984,7 +979,12 @@ impl MoexMapApp {
                             format!("{} • {} бумаг", index.code(), view.stocks.len()).into();
                     }
                     Ok(_) => {
-                        view.status = format!("Нет данных по индексу {}", index.code()).into();
+                        view.stocks.clear();
+                        view.status = if index == MarketIndex::Other {
+                            "Нет бумаг вне индексов с ненулевым оборотом (торги закрыты)".into()
+                        } else {
+                            format!("Нет данных по индексу {}", index.code()).into()
+                        };
                     }
                     Err(e) => {
                         view.status = format!("Ошибка загрузки: {e:#}").into();
