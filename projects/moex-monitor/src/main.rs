@@ -25,7 +25,6 @@ fn tokio_rt() -> &'static tokio::runtime::Runtime {
 enum MarketIndex {
     MoexBc,
     Imoex,
-    Rtsi,
     MoexOg,
     MoexFn,
     MoexMm,
@@ -38,10 +37,9 @@ enum MarketIndex {
 }
 
 impl MarketIndex {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 11] = [
         Self::MoexBc,
         Self::Imoex,
-        Self::Rtsi,
         Self::MoexOg,
         Self::MoexFn,
         Self::MoexMm,
@@ -57,7 +55,6 @@ impl MarketIndex {
         match self {
             Self::MoexBc => "MOEXBC",
             Self::Imoex => "IMOEX",
-            Self::Rtsi => "RTSI",
             Self::MoexOg => "MOEXOG",
             Self::MoexFn => "MOEXFN",
             Self::MoexMm => "MOEXMM",
@@ -74,7 +71,6 @@ impl MarketIndex {
         match self {
             Self::MoexBc => "MOEXBC",
             Self::Imoex => "IMOEX",
-            Self::Rtsi => "RTSI",
             Self::MoexOg => "Нефтегаз",
             Self::MoexFn => "Финансы",
             Self::MoexMm => "Металлы",
@@ -91,7 +87,6 @@ impl MarketIndex {
         match self {
             Self::MoexBc => "MOEXBC (Голубые фишки)",
             Self::Imoex => "IMOEX (Индекс МосБиржи)",
-            Self::Rtsi => "RTSI (Индекс РТС)",
             Self::MoexOg => "MOEXOG (Нефть и газ)",
             Self::MoexFn => "MOEXFN (Финансы)",
             Self::MoexMm => "MOEXMM (Металлы и добыча)",
@@ -1177,26 +1172,7 @@ impl Render for MoexMapApp {
         let map_w = f32::from(self.map_size.width);
         let map_h = f32::from(self.map_size.height);
 
-        let filtered_stocks: Vec<StockTile> = if self.search_query.is_empty() {
-            self.stocks.clone()
-        } else {
-            let q = self.search_query.as_str();
-            let matched: Vec<StockTile> = self
-                .stocks
-                .iter()
-                .filter(|s| {
-                    s.ticker.to_uppercase().contains(q) || s.name.to_uppercase().contains(q)
-                })
-                .cloned()
-                .collect();
-            if matched.is_empty() {
-                self.stocks.clone()
-            } else {
-                matched
-            }
-        };
-
-        let rects = compute_treemap(&filtered_stocks, map_w, map_h);
+        let rects = compute_treemap(&self.stocks, map_w, map_h);
         let hovered_stock = self
             .hovered_ticker
             .as_ref()
@@ -1231,7 +1207,7 @@ impl Render for MoexMapApp {
                             .h_flex()
                             .gap_2()
                             .items_center()
-                            .child(Badge::new().count(filtered_stocks.len()))
+                            .child(Badge::new().count(self.stocks.len()))
                             .child(Label::new(self.status.clone())),
                     )
                     .child(
